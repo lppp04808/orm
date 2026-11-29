@@ -4,11 +4,9 @@ declare(strict_types=1);
 
 namespace Pixiaoka\Orm\Gateway;
 
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Context;
 use Pixiaoka\Orm\Cast\Caster;
 use Pixiaoka\Orm\Entity;
-use Pixiaoka\Orm\Exception\CastException;
 use Pixiaoka\Orm\Exception\IdentityException;
 use Pixiaoka\Orm\Exception\OptimisticLockException;
 use Pixiaoka\Orm\Identity\Identity;
@@ -32,7 +30,7 @@ final class EntityGateway
     /** @var array<class-string<Entity>, \ReflectionClass<Entity>> */
     private static array $reflectionClasses = [];
 
-    private readonly RowCache $cache;
+    private readonly EntityIdentityTracker $identities;
 
     private readonly TransactionManager $transactions;
 
@@ -52,13 +50,13 @@ final class EntityGateway
         private readonly Caster         $caster = new Caster(),
         ?Clock                          $clock = null,
     ) {
-        $this->cache = new RowCache();
+        $this->identities = new EntityIdentityTracker();
         $this->events = new EventDispatcher();
         $this->clock = $clock ?? new SystemClock();
         $this->executor = new SqlExecutor($this->connection, $this->events, $this->clock);
         $this->transactions = new TransactionManager(
             $this->connection,
-            $this->cache,
+            $this->identities,
             $this->metadata,
             $this->caster,
             $this->executor,
@@ -69,7 +67,7 @@ final class EntityGateway
             $this->connection,
             $this->metadata,
             $this->caster,
-            $this->cache,
+            $this->identities,
             $this->executor,
             $this->transactions,
         );
@@ -94,12 +92,6 @@ final class EntityGateway
     }
 
     public function connection(): Connection { return $this->connection; }
-
-    /** @param class-string<Entity> $class */
-    public function clearCache(string $class): void
-    {
-        $this->cache->clearClass($class);
-    }
 
     /** @param class-string<Entity> $class */
     public function meta(string $class): ModelMeta
@@ -131,25 +123,7 @@ final class EntityGateway
         }
     }
 
-    /** @internal 关系图优先复用本次主查询对象，其次复用 canonical 缓存对象。 */
-    public function relationTarget(string $class, array $identity): ?Entity
-    {
-        return $this->cachedEntity($this->metadata->read($class), $identity);
-    }
-
-    /** @internal @return array<string, int|float|string|bool|null>|null */
-    public function knownIdentity(Entity $entity): ?array
-    {
-        return $this->cache->knownIdentity($entity);
-    }
-
-    /** @internal @return list<Entity> */
-    public function knownEntities(string $class): array
-    {
-        return $this->cache->knownEntities($class);
-    }
-
-    /** @internal 将 Loader 已按主键顺序转换的值映射为 RowCache 的列身份。 */
+    /** @internal 将 Loader 已按主键顺序转换的值映射为列身份。 */
     public function relationIdentity(string $class, array $values): array
     {
         $identity = [];
@@ -167,13 +141,7 @@ final class EntityGateway
         return $identity;
     }
 
-    /** @internal 只为失败恢复创建快照，不因此引入普通查询的 identity map。 */
-    public function relationCacheSnapshot(): array
-    {
-        return $this->cache->transactionSnapshot();
-    }
-
-    /** @internal 整棵关系树成功后才允许发布目标，子查询本身不修改缓存。 */
+    /** @internal 整棵关系树成功后才登记关系目标的身份。 */
     public function loadRelations(array $entities, string|array $relations): void
     {
         if ($entities !== []) {
@@ -191,11 +159,10 @@ final class EntityGateway
         $this->transactions->rememberEntity($entity);
     }
 
-    /** @internal 成功时登记旧状态供事务回滚，再把关系目标设为 canonical 缓存对象。 */
+    /** @internal 登记已加载目标的持久化身份。 */
     public function publishRelationTarget(Entity $entity): void
     {
-        $this->transactions->rememberEntity($entity);
-        $this->cacheSet($entity);
+        $this->trackEntity($entity, $this->meta($entity::class));
     }
 
     /** @internal 首次接触实体时建立弱归属，后续禁止跨连接或过期隐式换绑。 */
@@ -210,12 +177,6 @@ final class EntityGateway
         }
 
         return $this;
-    }
-
-    /** @internal 失败关系图只恢复快照，不能把查询失败的实体当成新数据发布。 */
-    public function restoreRelationCache(array $snapshot): void
-    {
-        $this->cache->restoreSnapshot($snapshot);
     }
 
     /** @internal 关系条件作为隔离 SQL 片段参与 Builder 的正常参数重编号。 */
@@ -399,8 +360,7 @@ final class EntityGateway
 
         if ($generated === null) {
             $entity->markPersisted($this);
-            $this->cacheSet($entity, true);
-            $this->transactions->rememberEntity($entity);
+            $this->trackEntity($entity, $meta, true);
             $entity->afterSave();
             $entity->afterInsert();
             $this->persistedIdentityOf($entity, $meta);
@@ -414,8 +374,7 @@ final class EntityGateway
 
         $entity->{$generated->property} = $this->caster->toPhp($meta->class, $generated, $id);
         $entity->markPersisted($this);
-        $this->cacheSet($entity, true);
-        $this->transactions->rememberEntity($entity);
+        $this->trackEntity($entity, $meta, true);
         $entity->afterSave();
         $entity->afterInsert();
         $this->persistedIdentityOf($entity, $meta);
@@ -427,14 +386,9 @@ final class EntityGateway
      */
     public function batchInsert(string $class, array $rows): void
     {
-        $this->bulk->batchInsert(
-            $this,
-            $class,
-            $rows,
-            function (Entity $entity, bool $inserted = false, string $softDeleteMode = 'default'): void {
-                $this->cacheSet($entity, $inserted, $softDeleteMode);
-            },
-        );
+        $this->bulk->batchInsert($this, $class, $rows, function (Entity $entity): void {
+            $this->trackEntity($entity, $this->meta($entity::class), true);
+        });
     }
 
     private function defaultValuesClause(): string
@@ -559,8 +513,7 @@ final class EntityGateway
         $entity->markPersisted($this);
         $entity->afterSave();
         $entity->afterUpdate();
-        $this->transactions->rememberEntity($entity);
-        $this->cacheSet($entity);
+        $this->trackEntity($entity, $meta);
     }
 
     // ---- 删除 ----
@@ -614,9 +567,6 @@ final class EntityGateway
         if ($expectedVersion === null && $affected !== 1) {
             throw new IdentityException($meta->class . ' delete must affect exactly one row');
         }
-        // 先清退旧可见性的缓存身份；回填时恢复缓存必须能还原事务前的有效状态。
-        $this->cacheClear($entity, $identity);
-        $this->transactions->recordDeletedIdentity($entity, $identity->parts);
         if ($softDelete !== null) {
             $entity->{$softDelete->property} = $deletedAt;
             if ($expectedVersion !== null) {
@@ -624,10 +574,11 @@ final class EntityGateway
             }
             $entity->markPersisted($this);
         } else {
+            $this->transactions->recordDeletedIdentity($meta->class, $identity->parts);
+            $this->identities->markDeleted($meta->class, [$identity->parts]);
             $entity->markDeleted();
         }
         $entity->afterDelete();
-        $this->cacheClear($entity, $identity);
         $this->assertPrimaryIdentity($entity, $meta, $identity);
     }
 
@@ -670,8 +621,7 @@ final class EntityGateway
             $entity->{$meta->version} = $expectedVersion + 1;
         }
         $entity->markPersisted($this);
-        $this->transactions->rememberEntity($entity);
-        $this->cacheSet($entity);
+        $this->trackEntity($entity, $meta);
     }
 
     public function forceDelete(Entity $entity): void
@@ -679,23 +629,13 @@ final class EntityGateway
         $this->delete($entity, true);
     }
 
-    // ---- 查找 —— 带缓存 ----
+    // ---- 按主键查找 ----
 
     /** @return Entity|null */
     public function find(string $class, array $key): ?Entity
     {
         $meta = $this->metadata->read($class);
         $identity = $this->identityFrom($meta, $key);
-        $cached = $this->cachedEntity($meta, $identity->parts);
-        if ($cached !== null) {
-            $this->forEntity($cached);
-            $softDelete = $meta->softDeleteField();
-            if ($softDelete === null || !$cached->propSet($softDelete->property)
-                || $cached->{$softDelete->property} === null) {
-                return $cached;
-            }
-            $this->cache->clear($class, $identity->parts);
-        }
         $params = [];
         $columns = array_map(
             fn (FieldMeta $field): string => $this->quote($field->column),
@@ -717,9 +657,7 @@ final class EntityGateway
         }
 
         $entity = $this->hydrate($meta, $row);
-        $this->forEntity($entity);
-        $this->transactions->rememberEntity($entity);
-        $this->cacheSet($entity);
+        $this->trackEntity($entity, $meta);
 
         return $entity;
     }
@@ -772,8 +710,7 @@ final class EntityGateway
         }
         $entity->markPersisted($this);
         $entity->clearLoadedRelations();
-        $this->transactions->rememberEntity($entity);
-        $this->cacheSet($entity);
+        $this->trackEntity($entity, $meta);
     }
 
     public function identityComplete(Entity $entity): bool
@@ -894,13 +831,7 @@ final class EntityGateway
     /** 批量恢复时按主键预查实际命中行，只同步这些已交付给调用方的实体。 */
     public function executeRestore(Builder $builder): int
     {
-        return $this->bulk->executeRestore(
-            $this,
-            $builder,
-            function (Entity $entity, bool $inserted = false, string $softDeleteMode = 'default'): void {
-                $this->cacheSet($entity, $inserted, $softDeleteMode);
-            },
-        );
+        return $this->bulk->executeRestore($this, $builder);
     }
 
     public function executeDelete(Builder $builder, bool $force = false): int
@@ -1000,69 +931,42 @@ final class EntityGateway
         $this->executor->dispatchObserved($dispatch);
     }
 
-    // ---- 查询执行 —— 带缓存 ----
+    // ---- 查询执行 ----
 
     /** @return list<Entity> */
-    public function executeQuery(string $class, array $query, array $relations = [], bool|string $cache = true): array
+    public function executeQuery(string $class, array $query, array $relations = []): array
     {
         $this->assertLockSupported($query['sql']);
         $meta = $this->metadata->read($class);
-        $cacheSoftDeleteMode = is_string($cache) ? $cache : 'default';
-        $cacheEnabled = $cache !== false;
-        $cacheSnapshot = $relations !== [] ? $this->cache->transactionSnapshot() : null;
         $rows = $this->runQueryAll($query['sql'], $query['params'], $class);
         $entities = [];
         foreach ($rows as $row) {
-            $entity = $this->hydrate($meta, $row);
-            $this->forEntity($entity);
-            $this->transactions->rememberEntity($entity);
-            if ($cacheEnabled && $relations === []) {
-                $this->cacheSet($entity, softDeleteMode: $cacheSoftDeleteMode);
-            }
-            $entities[] = $entity;
+            $entities[] = $this->hydrate($meta, $row);
         }
         if ($relations !== []) {
-            try {
-                $this->loadRelations($entities, $relations);
-                if ($cacheEnabled) {
-                    foreach ($entities as $entity) {
-                        $this->cacheSet($entity, softDeleteMode: $cacheSoftDeleteMode);
-                    }
-                }
-            } catch (\Throwable $e) {
-                $this->cache->restoreSnapshot($cacheSnapshot);
-                throw $e;
-            }
+            $this->loadRelations($entities, $relations);
+        }
+        foreach ($entities as $entity) {
+            $this->trackEntity($entity, $meta);
         }
 
         return $entities;
     }
 
-    /** @return Entity|null */
-    public function executeQueryOne(string $class, array $query, array $relations = [], string $cacheSoftDeleteMode = 'default'): ?Entity
+    public function executeQueryOne(string $class, array $query, array $relations = []): ?Entity
     {
         $this->assertLockSupported($query['sql']);
         $meta = $this->metadata->read($class);
-        $cacheSnapshot = $relations !== [] ? $this->cache->transactionSnapshot() : null;
         $row = $this->runQueryOne($query['sql'], $query['params'], $class);
         if ($row === null) {
             return null;
         }
 
         $entity = $this->hydrate($meta, $row);
-        $this->forEntity($entity);
-        $this->transactions->rememberEntity($entity);
-        if ($relations === []) {
-            $this->cacheSet($entity, softDeleteMode: $cacheSoftDeleteMode);
-        } else {
-            try {
-                $this->loadRelations([$entity], $relations);
-                $this->cacheSet($entity, softDeleteMode: $cacheSoftDeleteMode);
-            } catch (\Throwable $e) {
-                $this->cache->restoreSnapshot($cacheSnapshot);
-                throw $e;
-            }
+        if ($relations !== []) {
+            $this->loadRelations([$entity], $relations);
         }
+        $this->trackEntity($entity, $meta);
 
         return $entity;
     }
@@ -1129,7 +1033,7 @@ final class EntityGateway
         return new Identity($parts);
     }
 
-    /** 已持久化实体的 WHERE 与缓存身份必须同时匹配快照和当前属性，拒绝改键后误操作另一行。 */
+    /** 核对当前主键、持久化快照与已登记身份，拒绝改键后误操作另一行。 */
     private function persistedIdentityOf(Entity $entity, ModelMeta $meta, bool $checkKnownIdentity = true): Identity
     {
         $current = $this->identityOf($entity, $meta);
@@ -1145,15 +1049,15 @@ final class EntityGateway
             }
         }
 
-        $known = $this->cache->knownIdentity($entity);
+        $known = $this->identities->knownIdentity($entity);
         if ($checkKnownIdentity && $known !== null && $known !== $current->parts) {
-            throw new IdentityException($meta->class . ' primary key does not match its persisted cache identity; refresh before retrying');
+            throw new IdentityException($meta->class . ' primary key does not match its tracked persisted identity; refresh before retrying');
         }
 
         return $current;
     }
 
-    /** 钩子后的当前属性必须与数据库实际使用的身份一致，不得发布另一主键的缓存对象。 */
+    /** 钩子后的当前主键必须与数据库实际使用的主键一致。 */
     private function assertPrimaryIdentity(Entity $entity, ModelMeta $meta, Identity $identity): void
     {
         $current = $this->identityOf($entity, $meta);
@@ -1272,66 +1176,14 @@ final class EntityGateway
         $entity->{$property} = $this->caster->currentTimestamp($field);
     }
 
-    /** @param array<string, int|float|string|bool|null> $identity */
-    private function cachedEntity(ModelMeta $meta, array $identity): ?Entity
+    private function trackEntity(Entity $entity, ModelMeta $meta, bool $inserted = false): void
     {
-        $cached = $this->cache->get($meta->class, $identity);
-        if ($cached === null) {
-            return null;
-        }
-        try {
-            if ($this->persistedIdentityOf($cached, $meta)->parts === $identity) {
-                return $cached;
-            }
-        } catch (IdentityException|CastException) {
-            // 缺失或无法转换的主键也使条目失效。
-        }
-
-        // 只清退强缓存条目，保留已交付对象的弱身份和本地修改。
-        $this->cache->clear($meta->class, $identity);
-
-        return null;
-    }
-
-    private function cacheSet(Entity $entity, bool $inserted = false, string $softDeleteMode = 'default'): void
-    {
-        $meta = $this->metadata->read($entity::class);
-        $parts = [];
-        foreach ($meta->primaryKey as $field) {
-            if ($entity->propSet($field->property)) {
-                $parts[$field->column] = $this->caster->toDb($meta->class, $field, $entity->{$field->property});
-            }
-        }
-        if (count($parts) !== count($meta->primaryKey)) {
-            return;
-        }
-        if (!$entity->isNew()) {
-            // 新插入或删除后重插可替换旧弱身份，但主键仍必须匹配真实 SQL 返回的持久化快照。
-            // 普通缓存回填还要匹配曾交付对象的弱身份，拒绝发布篡改后的另一主键。
-            $this->persistedIdentityOf($entity, $meta, !$inserted);
-        }
-        $cached = $this->cachedEntity($meta, $parts);
-        if ($cached !== null && $cached !== $entity) {
-            $softDelete = $meta->softDeleteField();
-            if ($softDelete !== null && $cached->propSet($softDelete->property)) {
-                $visibility = $cached->{$softDelete->property} === null ? 'default' : 'only';
-                if ($softDeleteMode !== 'with' && $visibility !== $softDeleteMode) {
-                    // 旧缓存对象代表同一个数据库身份，不让一次不同范围的查询回退其已知状态。
-                    return;
-                }
-            }
-        }
-
+        $parts = $this->persistedIdentityOf($entity, $meta, !$inserted)->parts;
         $this->transactions->rememberEntity($entity);
         if ($inserted) {
             $this->transactions->recordInsertedIdentity($entity, $meta, $parts);
         }
-        $this->cache->set($entity, $parts);
-    }
-
-    private function cacheClear(Entity $entity, Identity $identity): void
-    {
-        $this->cache->clear($entity::class, $identity->parts);
+        $this->identities->track($entity, $parts);
     }
 
     private function quote(string $identifier): string

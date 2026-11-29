@@ -295,7 +295,7 @@ public DateTimeImmutable $published_at;
 
 所有时间落库前统一转为 UTC。`DATE` 截取的是 **UTC 日期**，不是原时区的墙上日期；按当地日历日存储时，请先在业务层转为该日 UTC 零点，或使用普通字符串字段。毫秒转换使用整数运算，支持负时间戳。非法日期、含时区或超过六位小数的存储文本，以及非整数 Unix 值都会抛出 `CastException`。Unix 输入必须落在 PHP 整数范围内，`UNIX_MS` 将日期时间转成存储值时也会检查该范围。
 
-`displayFormat` 使用 PHP 日期格式，`displayTimezone` 默认 UTC，单独设置时区而不设置格式会被拒绝。展示配置不影响 INSERT/UPDATE/UPSERT、WHERE 绑定、关系键、脏跟踪、主键缓存或 `refresh()`；它只改变 `toArray()` 的对应值。未设置展示格式时，`toArray()` 仍返回存储表示。
+`displayFormat` 使用 PHP 日期格式，`displayTimezone` 默认 UTC，单独设置时区而不设置格式会被拒绝。展示配置不影响 INSERT/UPDATE/UPSERT、WHERE 绑定、关系键、脏跟踪或 `refresh()`。它只改变 `toArray()` 的对应值。未设置展示格式时，`toArray()` 仍返回存储表示。
 
 自动 `#[CreatedAt]` / `#[UpdatedAt]` 同样支持这些存储。单实体和实体批量写入的自动值按声明提供微秒/毫秒；为保持同一批数组使用同一时刻，数组批量写入的缺省自动时间沿用整数秒。已有秒级模型不添加新常量即保持原行为。元数据缓存新增可选展示字段，旧格式缓存仍可导入。
 
@@ -349,9 +349,9 @@ try {
 }
 ```
 
-版本字段必须同时声明 `#[Column]`，类型是非空 `int`，每模型仅一个，不能兼任主键、生成列或自动时间字段。插入默认版本 `1`，显式 `0` 保留；负数与 `PHP_INT_MAX` 拒绝。删除同样带版本条件。影响行数不是 `1` 时抛异常，内存版本、快照和缓存不提前推进；无业务变化时不执行无意义的版本递增 UPDATE。不能手改版本属性绕过检查。
+版本字段必须同时声明 `#[Column]`，类型是非空 `int`，每模型仅一个，不能兼任主键、生成列或自动时间字段。插入默认版本 `1`，显式 `0` 保留；负数与 `PHP_INT_MAX` 拒绝。删除同样带版本条件。影响行数不是 `1` 时抛异常，内存版本和快照不提前推进。无业务变化时不执行无意义的版本递增 UPDATE。不能手改版本属性绕过检查。
 
-带 `#[Version]` 的模型不支持 Builder 条件 UPDATE/DELETE 或 UPSERT（包括冲突忽略），这些操作缺少逐实体旧版本快照。`executeRaw()` 不自动加版本条件或处理冲突，需由调用方控制 SQL、影响行数以及 `refresh()` / `flushCache()`。生成器只对非空、非主键、列名恰为 `version` 的 `int` 字段自动添加 `#[Version]`，其他字段名请显式添加。
+带 `#[Version]` 的模型不支持 Builder 条件 UPDATE/DELETE 或 UPSERT（包括冲突忽略），这些操作缺少逐实体旧版本快照。使用 `executeRaw()` 时，由调用方提供版本条件并通过影响行数检查冲突。写入后可重新查询或调用 `refresh()`。生成器只对非空、非主键、列名恰为 `version` 的 `int` 字段自动添加 `#[Version]`，其他字段名请显式添加。
 
 ### 软删除：#[SoftDelete]
 
@@ -459,11 +459,11 @@ if ($customer->relationLoaded('orders')) {
 
 - 关系不进入 `toArray()`、dirty tracking 或自动保存/删除；`save()` 保留关系，`refresh()` / `delete()` 清空。
 - 普通 `query()` 返回独立副本；只有单次关系图按主键去重，嵌套反向关系可指向本次主查询父对象。
-- 关系图成功后才统一安装关系并发布缓存，失败恢复字段、原值、关系及缓存；物理事务回滚也恢复这些状态。
-- 刷新缓存目标保留未保存字段；依赖已变化持久化关联键的旧关系会精确失效，本图待安装的新关系会在成功后替换它，未受影响的关系继续保留。需要丢弃本地修改时，应显式 `refresh()`，不能依赖关系加载覆盖。
+- 关系图全部加载成功后才安装关系。加载失败或事务回滚会恢复受影响的实体字段、原始值和关系。
+- `load()` 为构建关系图而重新读取传入的实体时，会保留未保存的字段。已持久化的关联键变化后，依赖该键的旧关系会失效。加载成功后会安装相应的新关系。需要丢弃本地修改时，请调用 `refresh()`。
 - 预加载是多条 SELECT，不是数据库原子快照；一致性要求高时放入事务并选择适当隔离级别。
 - 实体以弱引用记录首次读取/持久化它的 Gateway。`discard()` 后重新登记同一个 Gateway，仍可继续保存、刷新和加载关系；切到另一个 Gateway 则拒绝隐式读写，应显式重查。实体数据库操作仍必须显式选择 Session。原 Gateway 已销毁时，数据库操作和 `toArray()` 会明确报错，不能自动绑定新连接；`loadedRelation()` 只读已加载内存且不查询，无需 Session。
-- 弱归属不等于整个对象图都能立即释放：Gateway 的 `RowCache` 会强持有 LRU 内的实体，已加载关系也会持有相关实体。连接池每次借出需要完全隔离时，应创建新的 Gateway；归还前应丢弃该 Gateway、清理其缓存及外部实体/关系图引用，不能只释放一个 Entity 变量。原 Gateway 被销毁后的旧实体只能在新连接上显式重查。
+- Gateway 通过弱引用跟踪存活实体。已加载的关系仍可持有相关实体。连接池每次借出需要完全隔离时，应创建新的 Gateway。归还连接前应解除 Session 绑定，并释放 Gateway 及外部持有的实体关系图引用。
 - 当前不包含 `belongsToMany`、自动级联写入或属性懒加载；关联过滤和计数见下一节。
 
 ### 关联过滤与计数
@@ -502,7 +502,7 @@ $rows = Customer::query()
 
 `whereRelation()` 是 `whereHas()` 的单字段快捷方式；三参数始终按等值处理，即使值看起来像 `IN`、`=` 等运算符。四参数可使用普通结构化比较、NULL、数组 IN/NOT IN 和 BETWEEN，值经过目标模型 Caster。直接父查询可为单基表并带表 alias、普通 WHERE/OR、排序、分页；JOIN/GROUP/HAVING/UNION/派生表/DISTINCT 父查询不支持。`_orm_relation_N` 是 ORM 内部关联别名，父表 alias 或关系涉及的真实表名与已分配内部别名冲突时会明确拒绝，避免同名引用静默错数。
 
-`withCount()` 以相关 `COUNT(*)` 标量子查询添加原始输出列，不水合实体、不修改实体字段、关系状态或缓存，不产生 N+1 查询。默认别名是路径点替换为下划线再加 `_count`；相同路径可用不同别名重复计数，数组可声明多个路径和末级约束。最终输出名与默认模型列、显式投影或其他计数别名冲突会在构建 SQL 时拒绝。计数结果必须通过 `rows()`、`row()` 或 `value('orders_count')` 读取，不承诺 PDO 原始类型一定是 PHP int。
+`withCount()` 以相关 `COUNT(*)` 标量子查询添加原始输出列，返回原始结果，保持已加载关系，并避免 N+1 查询。默认别名是路径点替换为下划线再加 `_count`；相同路径可用不同别名重复计数，数组可声明多个路径和末级约束。最终输出名与默认模型列、显式投影或其他计数别名冲突会在构建 SQL 时拒绝。计数结果必须通过 `rows()`、`row()` 或 `value('orders_count')` 读取，不承诺 PDO 原始类型一定是 PHP int。
 
 关联过滤和计数约束只允许结构化 WHERE/OR、嵌套关联过滤；支持属性名和真实列名，约束列由当前关系自动限定。不支持 whereRaw/Expression、任意普通 Builder 子查询、显式表前缀、投影、withCount、JOIN、GROUP/HAVING、UNION、派生表、DISTINCT、alias、排序、limit/offset、行锁或 with。闭包必须返回 `null` 或传入的同一个 Builder；不得在闭包或其中的 OR 分组内执行 get/first/rows/row/value/count/build/preview/update/delete 等终结操作。非法约束在任何 SQL 之前拒绝。
 
@@ -549,7 +549,7 @@ $user->isNew(); // true
 $user->save();  // 在显式 Session 中走正常 INSERT 路径。
 ```
 
-`fromArray()` 通过 `new static()` 调用普通构造器。输入未提供的字段保留构造器设置的默认值和未初始化状态。返回实体没有 Gateway 绑定，原始值快照为空。构造本身不需要活跃 Session，不执行数据库操作、不写 RowCache，也不触发生命周期钩子；之后调用 `save()` 仍需 Session，并遵循正常插入规则、回填生成键。
+`fromArray()` 通过 `new static()` 调用普通构造器。输入未提供的字段保留构造器设置的默认值和未初始化状态。返回实体没有 Gateway 绑定，原始值快照为空。构造本身不需要活跃 Session，不执行数据库操作，也不触发生命周期钩子；之后调用 `save()` 仍需 Session，并遵循正常插入规则、回填生成键。
 
 仅接受带 `#[Column]` 的字段，可使用 PHP 属性名或真实列名。普通属性、关系方法和内部 `orm*` 状态均属于未知键。非字符串键、同一字段同时通过属性名和列名出现，一律抛出 `InvalidArgumentException`，即使值相同或已启用 `ignoreUnknown` 也不例外。未知键默认抛错；`ignoreUnknown: true` 只跳过未知键，不放宽其他校验。
 
@@ -577,6 +577,8 @@ $u->delete(); // ❌ IdentityException:"User is not persisted and cannot be dele
 ```
 
 ### find() —— 按主键查找
+
+提供有效主键时，每次查找都执行 SELECT，返回新实体或 `null`。参见[实体读取与跟踪](#11-实体读取与跟踪)。
 
 ```php
 // 代理键
@@ -645,7 +647,7 @@ $query = User::query()
     ->orderBy('id')
     ->limit(20);
 
-// 所有预览终结方法均返回 string，不查询数据库、不触碰缓存、不触发实体钩子。
+// 所有预览终结方法均返回 SQL 字符串，不查询数据库、不触发实体钩子。
 echo $query->preview()->get();
 echo $query->preview()->first();   // 仅在预览克隆上添加 LIMIT 1
 echo $query->preview()->count();
@@ -667,7 +669,7 @@ echo Article::query()->where('id', 7)->preview()->restore();
 echo Article::query()->onlyTrashed()->where('id', 7)->preview()->forceDelete();
 ```
 
-`preview()` 持有 `clone $this`，因此 `first()`、`restore()` 等操作不会改变原 Builder 的 `limit`、`softDeleteMode` 或缓存范围。带 `with()` 的 `get()` / `first()` 只返回主查询 SQL，不伪造预加载子查询。`rows()`、`row()`、`value()`、`count()` 保留真实终结方法的校验；`#[Version]` 模型的条件写预览仍会被拒绝，非软删除模型不能预览 `restore()` / `forceDelete()`，关系约束闭包内也不能调用预览终结操作。
+`preview()` 持有 `clone $this`，因此 `first()`、`restore()` 等操作不会改变原 Builder 的 `limit` 或 `softDeleteMode`。带 `with()` 的 `get()` / `first()` 只返回主查询 SQL，不伪造预加载子查询。`rows()`、`row()`、`value()`、`count()` 保留真实终结方法的校验；`#[Version]` 模型的条件写预览仍会被拒绝，非软删除模型不能预览 `restore()` / `forceDelete()`，关系约束闭包内也不能调用预览终结操作。
 
 插值使用词法状态机，只替换真正的命名参数，跳过成对引号、注释、PostgreSQL dollar-quoted 字符串和 `::type`。布尔值按当前驱动输出，非有限浮点数与缺失参数会被拒绝；字符串中的 NUL、换行、制表符等控制字符会显示为 `\0`、`\n`、`\t` 等可读转义，MySQL 字符串还会转义反斜杠。
 
@@ -717,7 +719,7 @@ $users = User::query()
 - `row()`：一行数组或 `null`；
 - `value()`：第一个字段或指定字段的标量。
 
-ORM 不会把缺列数组强行 hydrate 成实体，也不会把部分实体写进行缓存。原始数组不会自动转为 `Decimal`、`DateTimeImmutable` 等 PHP 对象。
+查询部分列时请读取原始数组。数组保留数据库返回值，无需水合为实体，也不会自动转换为 `Decimal`、`DateTimeImmutable` 等 PHP 对象。
 
 ### 6.2 投影、JOIN 和表别名
 
@@ -825,7 +827,7 @@ Raw 是**受信任的开发者 SQL**，不是用户输入拼接接口：
 - `Order::raw($sql, $params)` 创建可复用 Expression；不可再重复传参数；
 - `queryRaw/queryOneRaw` 返回数组；`executeRaw` 返回受影响行数，不自动 hydrate。
 
-Raw 写入模型数据后需要显式 `Order::flushCache()`；它绕过模型身份和生命周期钩子。
+原生 SQL 会绕过实体跟踪和生命周期钩子。写入后可重新查询，或对仍有对应行的实体调用 `refresh()`。
 
 ## 7. 条件 UPDATE / DELETE、UPSERT 与行锁
 
@@ -836,9 +838,9 @@ $affected = Order::query()->where('user_id', 7)->update(['qty' => 10]);
 $affected = Order::query()->whereIn('id', [1, 2])->delete();
 ```
 
-必须有 WHERE。空 IN 仍保留为恒假条件，不会退化为全表写；空 SET、主键修改、JOIN/GROUP/HAVING/UNION/投影/排序/分页/锁均拒绝。成功执行后清理该模型缓存，命中 0 行不是异常。
+必须有 WHERE。空 IN 仍保留为恒假条件，不会退化为全表写。空 SET、主键修改、JOIN/GROUP/HAVING/UNION/投影/排序/分页/锁均拒绝。允许影响 0 行。
 
-PostgreSQL/SQLite 使用 `DELETE ... RETURNING` 读取实际删除主键；MySQL 先对当前 Session 已交付实体的身份做受限预查，再执行 DELETE。两者都按模型 Caster 规范化主键，只把实际删除的对象标为未入库；对象即使已被 LRU 或批量写清出缓存，仍能通过弱引用身份表精确失效，不会误标同表其他实体。条件 UPDATE/UPSERT 不会更新调用方已经持有的旧实体对象，必要时请 `refresh()` 或重新查询。批量写不触发生命周期钩子。
+PostgreSQL/SQLite 使用 `DELETE ... RETURNING` 读取实际删除的主键。MySQL 先在当前 Gateway 跟踪的存活实体中查找匹配的主键，再执行 DELETE。各数据库都按模型 Caster 规范化主键，并将精确模型类和主键匹配的存活实例标为未入库。条件 UPDATE 或 UPSERT 后，可重新查询或调用 `refresh()` 读取当前值。批量写不触发生命周期钩子。
 
 MySQL 预查与外部并发写之间不提供跨 Session/进程的一致性保证，`isNew()` 状态也不是分布式锁。需要严格并发一致性时，请使用事务、数据库约束和行锁。
 
@@ -854,7 +856,7 @@ $affected = Order::query()->where('id', 1)->increment('qty', 3, [
 
 `increment()` 和 `decrement()` 使用一条参数化 SQL UPDATE 完成数据库原子运算，返回受影响行数。`$column` 支持模型属性名或真实列名，必须解析为非主键的 `int` 或 `float` 字段。`$amount` 必须是大于 0 的有限数值；int 字段只接受 int 步长，避免小数被静默截断。`$extra` 沿用 `update()` 的字段解析、主键保护和 Caster 类型转换，不能通过属性名或真实列名再次包含目标列。
 
-这两个方法与条件 `update()` 具有相同的 WHERE 和可写查询限制，保留软删除默认作用域，也可显式使用 `withTrashed()`。声明 `#[Version]` 的模型会被拒绝，因为批量增减无法保证逐实体版本语义。执行后清理该模型的行缓存；需要更新后的实体时应重新查询或调用 `refresh()`。已有实体实例不会被原地修改，也不会触发生命周期钩子。
+这两个方法与条件 `update()` 具有相同的 WHERE 和可写查询限制，保留软删除默认作用域，也可显式使用 `withTrashed()`。声明 `#[Version]` 的模型会被拒绝，因为批量增减无法保证逐实体版本语义。已持有的实体保留原字段值。可重新查询或调用 `refresh()` 读取更新后的值。增减操作绕过生命周期钩子。
 
 ### 7.3 跨方言 UPSERT
 
@@ -907,9 +909,9 @@ User::insertAll([$a, $b]);
 
 数组与 Entity 可以混批，SQL 保留输入行序，每块最多 500 行，并同时受 65535 个绑定参数上限约束。首条 INSERT 前会完成整批可预知检查：未知数组字段、属性名/真实列名或别名重复赋值、缺失必填值、错误提供生成主键、类型转换、实体模型/新旧状态/Gateway 归属、自动时间与版本默认值、前置钩子、钩子执行后的最终值和版本校验。数组显式 `null` 会按字段的可空性处理，不被误判为缺失；失败批次不会提前回填主键或发布实体。
 
-所有分块自动共享一个事务；调用方已有事务时嵌套为 SAVEPOINT。后续分块 SQL 失败会明确回滚本批已执行的前置分块，只有回滚成功才恢复实体和缓存；结果未知时保留异常并禁止复用连接。MySQL 的 DDL 隐式提交等结果未知场景不能当成回滚成功。
+所有分块自动共享一个事务，调用方已有事务时嵌套为 SAVEPOINT。后续分块 SQL 失败会明确回滚本批已执行的前置分块。只有回滚成功才恢复实体状态。结果未知时保留异常并禁止复用连接。MySQL 的 DDL 隐式提交可能导致结果未知。
 
-`beforeSave()` 和 `beforeInsert()` 可以补齐必填字段，每个实体各执行一次。常规批次会在全部 INSERT 成功后回填生成键、执行 `afterSave()` / `afterInsert()` 并发布缓存。预检失败时，前置钩子作出的修改和已自动填充的字段可能保留。写入或后置钩子失败时，数据库成功回滚后才恢复跟踪的实体和缓存状态。模型字段以外的业务属性和外部副作用由调用方负责。
+`beforeSave()` 和 `beforeInsert()` 可以补齐必填字段，每个实体各执行一次。常规批次会在全部 INSERT 成功后回填生成键，并执行 `afterSave()` / `afterInsert()`。预检失败时，前置钩子作出的修改和已自动填充的字段可能保留。写入或后置钩子失败时，数据库成功回滚后才恢复跟踪的实体状态。模型字段以外的业务属性和外部副作用由调用方负责。
 
 模型同时包含可写字段和生成键时，包含实体的多行批次要求连接支持 `INSERT ... RETURNING`。使用 MySQL 时，可在事务中逐行 `save()`。如果不需要回填 ID，也可传入纯数组批次。
 
@@ -944,11 +946,11 @@ User::transaction(function () {
 
 `PdoConnection` 实现 `ManagedConnection`：深度 1 执行 PDO 原生 begin/commit/rollback；深度 2 及以后执行 `SAVEPOINT sp_N`、`RELEASE SAVEPOINT sp_N`、`ROLLBACK TO SAVEPOINT sp_N` 后释放保存点。内层释放不是独立提交，最外层回滚仍会撤销全部工作。不要在此适配器上混用未受管的 `$pdo->beginTransaction()`，混用会被拒绝。
 
-每层 SAVEPOINT 有独立的实体、缓存与身份快照：内层回滚恢复该层首次读取、修改或插入的对象，外层事务可继续；最外层回滚恢复整链基线。只实现旧 `Connection` 的装饰器不强制实现 `ManagedConnection`，其嵌套 `transaction()` 仍复用外层回调，不提供独立保存点回滚；这是兼容路径，不应据此推断 `PdoConnection` 的行为。
+每层 SAVEPOINT 保存独立的实体状态和跟踪身份快照。内层回滚恢复该层首次读取、修改或插入的对象，外层事务可继续；最外层回滚恢复整链基线。只实现旧 `Connection` 的装饰器不强制实现 `ManagedConnection`，其嵌套 `transaction()` 仍复用外层回调，不提供独立保存点回滚；这是兼容路径，不应据此推断 `PdoConnection` 的行为。
 
 `Session::discard()` 对受管连接调用整链 `forceRollback()`，不是只回滚当前 SAVEPOINT。即使作用域在嵌套事务中提前退出，也不能把还有未确认结果的连接归还连接池。
 
-最外层事务回滚会恢复当前 Gateway 已交付且仍存活实体的持久化字段、未初始化状态、`isNew()`、原始快照、版本与缓存身份，包括事务内首次从数据库读取的对象。同主键的多个对象恢复事务开始前的共同基线，缓存优先保留事务开始前的 canonical 对象，后查询副本不覆盖它。回滚后旧对象可直接保存，新插入对象可重新插入。
+最外层事务回滚会恢复当前 Gateway 跟踪的存活实体的持久化字段、未初始化状态、`isNew()`、原始快照、版本和已加载关系，包括事务内首次从数据库读取的对象。主键相同的多个对象回滚后仍是独立实例。回滚后，已有对象可继续保存，已回滚的插入操作可以重试。
 
 新插入行的重复查询副本在回滚后也会失效，不能利用已读取的生成主键绕过插入保护。删除旧行后重插：若数据库复用旧主键，重插对象和查询副本恢复旧行基线；若分配新主键，则按事务新增行失效。非 `#[Column]` 业务属性和钩子的外部副作用不在恢复范围。
 
@@ -999,21 +1001,20 @@ final class Order extends Entity
 | `beforeDelete()` | delete 之前 |
 | `afterDelete()` | delete 之后 |
 
-## 11. 行缓存
+## 11. 实体读取与跟踪
 
-**进程内自动管理**。同一个精确模型 class + 主键的 `find()` 会命中缓存返回同一个对象实例。不同模型即使主键值相同也不会共享缓存身份。
+每次调用 `find()` 都会按主键执行 SELECT，查到对应行时水合为新实例。多次调用 `Builder::get()` 或查询关系也会各自水合。读取遵循当前连接和事务可见的数据库状态。要原地更新已持有的实体并丢弃本地字段修改，请调用 `refresh()`。
 
 ```php
 $a = Asset::find(['user_id' => 1, 'key' => 'x']);
 $b = Asset::find(['user_id' => 1, 'key' => 'x']);
-// $a === $b（同一个实例）
+// 如果该行存在，$a !== $b。
 ```
 
-- 查询结果也会写入缓存（`Builder::get()` 返回的实体）
-- 使用 PHP 有序关联数组维护真正的 O(1) LRU：读取命中也会刷新热度，默认容量 1024 行
-- 条件写与删除按精确模型类失效，避免误标其他模型的存活实体
-- `delete()` 后自动清退缓存；事务每层保存独立快照，回滚恢复该层对应的 LRU 与 canonical 对象，再补齐缺失身份
-- 缓存在进程内有效，不跨进程；不是跨进程一致性或分布式锁机制
+- 同一次预加载关系图可按模型和主键共享同一实例。
+- Gateway 通过弱引用跟踪存活的实体，用于事务回滚和标记已删除实体。跟踪按 Gateway 和精确模型类隔离，不参与提供查询结果。
+- 应用有热点读缓存需求时，可在 Repository 层缓存 DTO 或快照，并自行定义过期和失效规则。
+- 要读取原生 SQL 写入后的数据，请重新查询，或对仍有对应行的实体调用 `refresh()`。PDO 执行新查询时可以复用预处理语句。参见[语句缓存](#语句缓存)。
 
 ## 12. 脏跟踪
 

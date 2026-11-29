@@ -58,9 +58,6 @@ final class QueryState
     /** @var 'default'|'with'|'only' */
     public string $softDeleteMode = 'default';
 
-    /** @var 'default'|'with'|'only' */
-    public string $cacheSoftDeleteMode = 'default';
-
     /** @var array<int|string, mixed> */
     public array $eagerRelations = [];
     public bool $nestedUnion = false;

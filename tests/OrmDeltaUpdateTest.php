@@ -172,23 +172,27 @@ final class OrmDeltaUpdateTest extends TestCase
         self::assertSame(3.0, (float) DeltaCounter::query()->where('id', $row->id)->value('ratio'));
     }
 
-    public function testSuccessfulUpdateInvalidatesFindCacheAndRereadsLatestValue(): void
+    public function testFindReadsLatestValueAfterRawAndConditionalUpdates(): void
     {
         $row = new DeltaCounter();
         $row->count = 10;
         $row->save();
         $id = $row->id;
 
-        $cached = DeltaCounter::find(['id' => $id]);
-        self::assertSame($row, $cached);
+        $before = DeltaCounter::find(['id' => $id]);
+        self::assertNotNull($before);
+        self::assertNotSame($row, $before);
+        self::assertSame(10, $before->count);
         $this->pdo->exec('UPDATE delta_counter SET counter_count = 20 WHERE id = ' . $id);
+        self::assertSame(20, DeltaCounter::find(['id' => $id])?->count);
 
         self::assertSame(1, DeltaCounter::query()->where('id', $id)->increment('count', 3));
         $fresh = DeltaCounter::find(['id' => $id]);
         self::assertNotNull($fresh);
-        self::assertNotSame($row, $fresh);
+        self::assertNotSame($before, $fresh);
         self::assertSame(23, $fresh->count);
         self::assertSame(10, $row->count);
+        self::assertSame(10, $before->count);
     }
 
     public function testSoftDeleteScopeIsPreservedAndWithTrashedCanUpdate(): void

@@ -593,7 +593,7 @@ function runScenarios(string $driver, PDO $pdo, RecordingConnection $rec, Check 
         $check->no('b. 代理键 insert', $e->getMessage());
     }
 
-    // c. find 按主键查回（query 直读库，绕开行缓存）
+    // c. 按主键查询并核对持久化字段
     try {
         $found = VerifyItem::query()->where('id', $item->id)->first();
         $same = $found !== null
@@ -1132,7 +1132,8 @@ function runComplexScenarios(string $driver, PDO $pdo, RecordingConnection $rec,
         ]);
         $newRow = VerifyItem::query()->where('id', $newId)->row();
         $check->assert($newRow !== null && (int) $newRow['created_at'] > 0, 'o2. UPSERT 新行自动填充 created_at', json_encode($newRow, JSON_UNESCAPED_UNICODE));
-        $newCached = VerifyItem::find(['id' => $newId]);
+        $firstCopy = VerifyItem::find(['id' => $newId]);
+        $secondCopy = VerifyItem::find(['id' => $newId]);
 
         // o3. 忽略模式：冲突时原行不变
         VerifyItem::upsert([
@@ -1183,12 +1184,9 @@ function runComplexScenarios(string $driver, PDO $pdo, RecordingConnection $rec,
         $deleted = VerifyItem::query()->where('sku', 'CQ-NEW')->delete();
         $stillThere = VerifyItem::query()->where('sku', 'CQ-NEW')->row();
         $check->assert($deleted === 1 && $stillThere === null, 'p2. 条件 DELETE 返回 1 且行消失', "deleted={$deleted}");
-        $check->assert($newCached->isNew(), 'p2b. 条件 DELETE 使命中缓存的实体失效', json_encode([
-            'newId' => $newId,
-            'deleteSql' => $rec->log[count($rec->log) - 2] ?? null,
-            'returned' => $rec->log[count($rec->log) - 1] ?? null,
-            'cachedStillPersisted' => !$newCached->isNew(),
-        ], JSON_UNESCAPED_UNICODE));
+        $check->assert($firstCopy !== null && $secondCopy !== null && $firstCopy !== $secondCopy
+            && $firstCopy->isNew() && $secondCopy->isNew(),
+            'p2b. 条件 DELETE 使同一行的两个存活实体都失效');
 
         $guards = 0;
         foreach ([
@@ -1297,10 +1295,11 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
         } catch (OptimisticLockException $e) {
             $check->assert($e->operation === 'DELETE' && $e->expectedVersion === 1, 'r6. 右连接陈旧 DELETE 抛 OptimisticLockException', $e->getMessage());
         }
+        $current = VerifyVersionRecord::find(['id' => $id]);
         $check->assert(
             $right->revision === 1 && $right->takeOriginal() === $staleOriginal && !$right->isNew()
-                && VerifyVersionRecord::find(['id' => $id]) === $right,
-            'r7. 陈旧 DELETE 后版本/快照/持久化身份及缓存对象保持不变',
+                && $current !== null && $current !== $right && $current->revision === 2 && $current->body === 'left-winner',
+            'r7. 陈旧 DELETE 保留原对象版本与快照，重新查询返回数据库最新状态',
         );
 
         $right->refresh();
@@ -1329,14 +1328,13 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
         $readBefore->body = 'read-before';
         $readBefore->save();
         $readId = $readBefore->id;
-        $leftGateway->clearCache(VerifyVersionRecord::class); // 强制事务内读取真实数据库
 
         $fresh = new VerifyVersionRecord();
         $fresh->body = 'new-row';
         $readInTransaction = null;
         $freshId = null;
         try {
-            VerifyVersionRecord::transaction(function () use ($record, $fresh, $readId, &$readInTransaction, &$freshId, $check): void {
+            VerifyVersionRecord::transaction(function () use ($record, $fresh, $readBefore, $readId, &$readInTransaction, &$freshId, $check): void {
                 $record->body = 'first-transient';
                 $record->save();
                 $record->body = 'second-transient';
@@ -1348,7 +1346,8 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
                 $check->assert(!$fresh->isNew() && $fresh->revision === 1, 'r12. 事务内新建实体获得 id 与 revision=1');
 
                 $readInTransaction = VerifyVersionRecord::query()->where('id', $readId)->first();
-                $check->assert($readInTransaction !== null && $readInTransaction->revision === 1, 'r13. 事务内从数据库读出独立实体');
+                $check->assert($readInTransaction !== null && $readInTransaction !== $readBefore && $readInTransaction->revision === 1,
+                    'r13. 事务内从数据库读出独立实体');
                 if ($readInTransaction !== null) {
                     $readInTransaction->body = 'read-transient';
                     $readInTransaction->save();
@@ -1367,32 +1366,20 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
             'r16. 回滚恢复已有实体字段/revision/original/isNew',
             json_encode(['values' => $record->toArray(), 'original' => $record->takeOriginal(), 'isNew' => $record->isNew()], JSON_UNESCAPED_UNICODE),
         );
-        $cachedRecord = VerifyVersionRecord::find(['id' => $recordId]);
-        $check->assert($cachedRecord === $record, 'r17. 回滚恢复已有实体缓存对象身份', json_encode([
-            'expectedObjectId' => spl_object_id($record),
-            'cachedObjectId' => $cachedRecord === null ? null : spl_object_id($cachedRecord),
-            'expected' => $record->toArray(),
-            'cached' => $cachedRecord?->toArray(),
-        ], JSON_UNESCAPED_UNICODE));
+        $freshRecord = VerifyVersionRecord::find(['id' => $recordId]);
+        $check->assert($freshRecord !== $record && $freshRecord?->toArray() === $record->toArray(),
+            'r17. 回滚后 find 读出字段一致的新实例');
         $check->assert(
             $fresh->isNew() && !$fresh->propSet('id') && !$fresh->propSet('revision') && $fresh->body === 'new-row',
             'r18. 回滚恢复事务内新建实体的未入库及未初始化生成字段状态',
         );
-        $cachedRead = $readInTransaction === null ? null : VerifyVersionRecord::find(['id' => $readId]);
+        $freshRead = VerifyVersionRecord::find(['id' => $readId]);
         $check->assert(
             $readInTransaction !== null && $readInTransaction->body === 'read-before'
                 && $readInTransaction->revision === 1 && !$readInTransaction->isNew()
                 && $readInTransaction->takeOriginal() === ['body' => 'read-before', 'revision' => 1]
-                && $cachedRead === $readInTransaction,
-            'r19. 回滚恢复事务内读取后修改实体及其缓存身份',
-            $readInTransaction === null ? '事务内没有读到实体' : json_encode([
-                'expectedObjectId' => spl_object_id($readInTransaction),
-                'cachedObjectId' => $cachedRead === null ? null : spl_object_id($cachedRead),
-                'expected' => $readInTransaction->toArray(),
-                'expectedOriginal' => $readInTransaction->takeOriginal(),
-                'expectedIsNew' => $readInTransaction->isNew(),
-                'cached' => $cachedRead?->toArray(),
-            ], JSON_UNESCAPED_UNICODE),
+                && $freshRead !== $readInTransaction && $freshRead?->toArray() === $readInTransaction->toArray(),
+            'r19. 回滚恢复事务内读取后修改的实体，再查询返回新实例',
         );
 
         $committedRow = VerifyVersionRecord::query()->where('id', $recordId)->row();
@@ -1416,9 +1403,6 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
         $check->no('r. Version 实连场景执行意外中断', $e::class . ': ' . $e->getMessage());
     } finally {
         // 右侧独立 PDO 创建的表也必须由它自己清理，不能借用左侧连接的所有权。
-        if (isset($rightGateway)) {
-            $rightGateway->clearCache(VerifyVersionRecord::class);
-        }
         if (isset($rightPdo)) {
             try {
                 dropOwnedTables($rightPdo, $driver);
@@ -1426,8 +1410,6 @@ function runVersionScenarios(string $driver, string $dsn, string $user, string $
                 $check->no('r. 右侧独立连接清理', $e::class . ': ' . $e->getMessage());
             }
         }
-        // 在归还连接池之前释放本场景全部实体，RowCache 的已知对象身份不应延长测试连接生命周期。
-        $leftGateway->clearCache(VerifyVersionRecord::class);
         Session::use($leftGateway);
     }
 }
@@ -1517,30 +1499,48 @@ function runRelationScenarios(string $driver, PDO $pdo, Check $check): void
             && $tenants[1]->loadedRelation('entries')[0]->loadedRelation('owner')->name === 'B',
             's8. 复合键按元组关联，跨租户不串数据');
 
-        $cached = VerifyRelationCustomer::find(['id' => 1])->load('profile');
-        $previousProfile = $cached->loadedRelation('profile');
+        $held = VerifyRelationCustomer::find(['id' => 1])->load('profile');
+        $previousProfile = $held->loadedRelation('profile');
         $pdo->exec('UPDATE ' . VerifyRelationCustomer::table() . " SET name = 'database-name' WHERE id = 1");
-        $refreshed = VerifyRelationOrder::query()->with('customer')->where('id', 1)->first();
-        $check->assert($refreshed->loadedRelation('customer') === $cached
-            && $cached->name === 'database-name' && $cached->loadedRelation('profile') === $previousProfile,
-            's9. 关系图刷新 canonical 对象但保留既有关系');
+        $loaded = VerifyRelationOrder::query()->with('customer')->where('id', 1)->first()->loadedRelation('customer');
+        $check->assert($loaded !== $held && $loaded?->name === 'database-name'
+            && $held->name === 'alice' && $held->loadedRelation('profile') === $previousProfile,
+            's9. 关系图从数据库读取新实例，原实例与其已加载关系保持不变');
 
-        $pdo->exec('UPDATE ' . VerifyRelationCustomer::table() . " SET name = 'transaction-name' WHERE id = 1");
         try {
-            VerifyRelationCustomer::transaction(static function () use ($cached, $check): void {
-                $order = VerifyRelationOrder::query()->with('customer')->where('id', 1)->first();
-                $check->assert($order->loadedRelation('customer') === $cached
-                    && $cached->name === 'transaction-name', 's10. 事务内读取关系图并刷新目标');
+            $held->load(['orders.customer.profile', 'missing']);
+            $check->no('s9b. 失败图恢复图内合并的字段和原有关系', '没有抛出预期异常');
+        } catch (\Pixiaoka\Orm\Exception\MetadataException) {
+            $check->assert($held->name === 'alice' && $held->loadedRelation('profile') === $previousProfile
+                && !$held->relationLoaded('orders'),
+                's9b. 失败图恢复图内合并的字段和原有关系');
+        }
+
+        $order = VerifyRelationOrder::find(['id' => 1]);
+        try {
+            VerifyRelationCustomer::transaction(static function () use ($loaded, $order, $check): void {
+                $loaded->name = 'transaction-name';
+                $loaded->save();
+                $order->load('customer');
+                $target = $order->loadedRelation('customer');
+                $check->assert($target !== $loaded && $target?->name === 'transaction-name',
+                    's10. 事务内关系图通过数据库读取独立目标实例');
                 throw new RuntimeException('relation rollback');
             });
             $check->no('s11. 关系事务异常传播', '没有抛出预期异常');
         } catch (RuntimeException $e) {
             $check->assert($e->getMessage() === 'relation rollback', 's11. 关系事务异常传播', $e->getMessage());
         }
-        $check->assert($cached->name === 'database-name'
-            && VerifyRelationCustomer::find(['id' => 1]) === $cached
-            && $cached->loadedRelation('profile') === $previousProfile,
-            's12. 回滚恢复目标字段、缓存身份和关系状态');
+        $reread = VerifyRelationCustomer::find(['id' => 1]);
+        $check->assert($loaded?->name === 'database-name' && $reread !== $loaded && $reread?->name === 'database-name'
+            && !$order->relationLoaded('customer') && $held->relationLoaded('profile')
+            && $held->loadedRelation('profile') === $previousProfile,
+            's12. 回滚恢复目标字段和关系状态，再查询返回新实例', json_encode([
+                'loadedName' => $loaded?->name,
+                'rereadName' => $reread?->name,
+                'orderHasCustomer' => $order->relationLoaded('customer'),
+                'heldProfilePreserved' => $held->relationLoaded('profile') && $held->loadedRelation('profile') === $previousProfile,
+            ], JSON_UNESCAPED_UNICODE));
         $pdo->exec('UPDATE ' . VerifyRelationCustomer::table() . " SET name = 'alice' WHERE id = 1");
 
         $bulkTenants = [];
@@ -1589,31 +1589,46 @@ function runRelationScenarios(string $driver, PDO $pdo, Check $check): void
             $changed->load(['customer', 'missing']);
             $check->no('s15. 失败关系图恢复旧外键和已加载关系', '没有抛出预期异常');
         } catch (\Pixiaoka\Orm\Exception\MetadataException) {
+            $currentOrder = VerifyRelationOrder::find(['id' => 1]);
             $check->assert($changed->customer_id === 1 && $changed->loadedRelation('customer') === $alice
-                && VerifyRelationOrder::find(['id' => 1]) === $changed,
-                's15. 失败关系图恢复旧外键和已加载关系');
+                && $currentOrder !== $changed && $currentOrder?->customer_id === 2,
+                's15. 失败关系图保留旧外键和已加载关系，单独查询返回新外键');
         }
-        $bob = VerifyRelationCustomer::query()->with('orders.customer')->where('id', 2)->first();
-        $check->assert($bob?->loadedRelation('orders')[0] === $changed
-            && $changed->customer_id === 2 && $changed->loadedRelation('customer') === $bob,
-            's16. 嵌套图按数据库新外键刷新并替换旧关系');
+        $bob = VerifyRelationCustomer::query()->with([
+            'orders' => static fn (Builder $query): Builder => $query->where('id', 1),
+            'orders.customer',
+        ])->where('id', 2)->first();
+        $bobOrder = $bob?->loadedRelation('orders')[0] ?? null;
+        $check->assert($bobOrder !== $changed && $bobOrder?->customer_id === 2
+            && $bobOrder->loadedRelation('customer') === $bob
+            && $changed->customer_id === 1 && $changed->loadedRelation('customer') === $alice,
+            's16. 嵌套图读取新外键，反向关系复用本图主对象');
 
-        $pdo->exec('UPDATE ' . VerifyRelationOrder::table() . ' SET customer_id = 1 WHERE id = 1');
         try {
-            VerifyRelationOrder::transaction(static function () use ($changed): void {
-                $loaded = VerifyRelationCustomer::query()->with('orders.customer')->where('id', 1)->first();
-                if ($changed->loadedRelation('customer')?->id !== 1
-                    || $changed->loadedRelation('customer') !== $loaded) {
-                    throw new RuntimeException('事务内没有读到新关系');
-                }
+            VerifyRelationOrder::transaction(static function () use ($pdo, $bobOrder, $check): void {
+                $pdo->exec('UPDATE ' . VerifyRelationOrder::table() . ' SET customer_id = 1 WHERE id = 1');
+                $bobOrder->refresh();
+                $bobOrder->load(['customer.orders' => static fn (Builder $query): Builder => $query->where('id', 1)]);
+                $customer = $bobOrder->loadedRelation('customer');
+                $check->assert($bobOrder->customer_id === 1 && $customer?->id === 1
+                    && ($customer->loadedRelation('orders')[0] ?? null) === $bobOrder,
+                    's17a. 事务内刷新外键后，嵌套图复用本图订单');
                 throw new RuntimeException('rollback refreshed key');
             });
             $check->no('s17. 关系图事务回滚恢复关联键和旧关系', '没有抛出预期异常');
         } catch (RuntimeException $e) {
+            $currentOrder = VerifyRelationOrder::find(['id' => 1]);
             $check->assert($e->getMessage() === 'rollback refreshed key'
-                && $changed->customer_id === 2 && $changed->loadedRelation('customer') === $bob,
-                's17. 关系图事务回滚恢复关联键和旧关系', $e->getMessage());
+                && $bobOrder?->customer_id === 2 && $bobOrder->relationLoaded('customer')
+                && $bobOrder->loadedRelation('customer') === $bob && $currentOrder !== $bobOrder && $currentOrder?->customer_id === 2,
+                's17. 关系图事务回滚恢复关联键和旧关系', json_encode([
+                    'exception' => $e->getMessage(),
+                    'heldCustomerId' => $bobOrder?->customer_id,
+                    'heldRelationRestored' => $bobOrder?->relationLoaded('customer') && $bobOrder->loadedRelation('customer') === $bob,
+                    'currentCustomerId' => $currentOrder?->customer_id,
+                ], JSON_UNESCAPED_UNICODE));
         }
+        $pdo->exec('UPDATE ' . VerifyRelationOrder::table() . ' SET customer_id = 1 WHERE id = 1');
 
         $paidCustomers = VerifyRelationCustomer::query()->whereRelation('orders', 'status', 'paid')->orderBy('id')->get();
         $unpaidCustomers = VerifyRelationCustomer::query()->whereDoesntHave(

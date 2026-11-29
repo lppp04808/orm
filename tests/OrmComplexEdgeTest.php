@@ -728,7 +728,7 @@ SQL;
         }
     }
 
-    public function testConditionalDeleteInvalidatesLiveEntityAfterUpsertEvictsItFromLru(): void
+    public function testConditionalDeleteMarksEveryLiveInstanceOfTheDeletedRow(): void
     {
         $entity = ComplexOrder::find(['id' => 1]);
         self::assertNotNull($entity);
@@ -740,17 +740,22 @@ SQL;
             'price' => \Pixiaoka\Orm\Cast\BcDecimal::fromString('20.00'),
             'happened_at' => new DateTimeImmutable('2026-03-02 00:00:00', new DateTimeZone('UTC')),
         ]);
+        $another = ComplexOrder::find(['id' => 1]);
         $survivor = ComplexOrder::find(['id' => 3]);
-        self::assertNotSame($entity, ComplexOrder::find(['id' => 1]),
-            '前置条件：UPSERT 已把原实体清出 LRU，而不是继续命中缓存');
+        self::assertNotNull($another);
+        self::assertNotNull($survivor);
+        self::assertNotSame($entity, $another);
+        self::assertSame('OTHER-UPSERT', ComplexOrder::find(['id' => 2])?->sku);
 
         self::assertSame(1, ComplexOrder::query()->where('id', 1)->delete());
-        self::assertTrue($entity->isNew(), '已清出 LRU 但仍被调用方持有的对象也必须精确失效');
+        self::assertTrue($entity->isNew());
+        self::assertTrue($another->isNew());
+        self::assertNull(ComplexOrder::find(['id' => 1]));
         self::assertFalse($survivor->isNew(), '未删除主键对应的实体不能被误标删除');
         self::assertNotNull(ComplexOrder::find(['id' => 3]));
     }
 
-    public function testMysqlDeleteNormalizesBoolPrimaryKeyBeforeInvalidatingCache(): void
+    public function testMysqlDeleteNormalizesBoolPrimaryKeyBeforeMarkingEntityDeleted(): void
     {
         $connection = new FakeDialectConnection('mysql');
         $connection->selectResults = [['active' => 1]];
@@ -761,7 +766,7 @@ SQL;
         $entity->active = true;
         $entity->value = 'old';
         $entity->save();
-        self::assertSame($entity, BoolKeyEntity::find(['active' => true]));
+        self::assertFalse($entity->isNew());
         self::assertSame(1, BoolKeyEntity::query()->where('active', true)->delete());
         self::assertTrue($entity->isNew());
         self::assertStringStartsWith('SELECT `active` FROM `bool_key` WHERE `active` = :q0', $connection->queries[0]['sql']);
@@ -778,8 +783,6 @@ SQL;
         $tag = ComplexTag::find(['order_id' => 1, 'label' => 'new']);
         self::assertNotNull($order);
         self::assertNotNull($tag);
-        $cache = (new \ReflectionProperty(EntityGateway::class, 'cache'))->getValue($gateway);
-        $cache->set($tag, ['order_id' => 1, 'label' => 'new']);
         self::assertSame(1, ComplexOrder::query()->where('id', 1)->delete());
         self::assertCount(1, $connection->selects);
         $preselect = $connection->selects[0];

@@ -117,7 +117,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \DomainException('business after implicit commit');
 
         try {
@@ -254,7 +254,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \DomainException('business failure');
 
         try {
@@ -291,7 +291,7 @@ final class TransactionFailureMatrixTest extends TestCase
             performFailedRollback: false,
         );
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \DomainException('business failure');
 
         try {
@@ -351,7 +351,7 @@ final class TransactionFailureMatrixTest extends TestCase
             performFailedRollback: false,
         );
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
 
         try {
             $gateway->transaction(static function () use ($record): void {
@@ -392,7 +392,7 @@ final class TransactionFailureMatrixTest extends TestCase
             commitFailure: $throws ? $commitFailure : null,
         );
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
 
         try {
             $gateway->transaction(static function () use ($record): void {
@@ -456,7 +456,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $other = $this->persistedRecord($gateway);
+        $other = $this->persistedRecord();
         $other->body = 'before outer transaction';
         $other->save();
         $new = new MatrixRecord();
@@ -482,7 +482,10 @@ final class TransactionFailureMatrixTest extends TestCase
         self::assertNotNull($newId);
         self::assertTrue($new->isNew());
         self::assertNull(MatrixRecord::find(['id' => $newId]));
-        self::assertSame($other, MatrixRecord::find(['id' => $other->id]));
+        $fresh = MatrixRecord::find(['id' => $other->id]);
+        self::assertNotSame($other, $fresh);
+        self::assertSame('before outer transaction', $fresh?->body);
+        self::assertSame(2, $fresh?->revision);
         self::assertSame(['before outer transaction', 2], $this->rows($connection)[0]);
     }
 
@@ -600,7 +603,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \DomainException('rollback only inner');
 
         $gateway->transaction(function () use ($gateway, $record, $business): void {
@@ -641,14 +644,17 @@ final class TransactionFailureMatrixTest extends TestCase
             'RELEASE SAVEPOINT sp_2',
         ], $connection->savepointSql());
         self::assertFalse($connection->pdo->inTransaction());
-        self::assertSame($record, MatrixRecord::find(['id' => $record->id]), '内层回滚不能清掉外层已提交缓存身份');
+        $fresh = MatrixRecord::find(['id' => $record->id]);
+        self::assertNotSame($record, $fresh);
+        self::assertSame('outer write', $fresh?->body);
+        self::assertSame(2, $fresh?->revision);
     }
 
     public function testUncaughtInnerBusinessExceptionRollsBackWholeChainAndPropagates(): void
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \DomainException('uncaught nested failure');
 
         try {
@@ -681,7 +687,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
 
         try {
             $gateway->transaction(function () use ($gateway, $record): void {
@@ -719,7 +725,7 @@ final class TransactionFailureMatrixTest extends TestCase
     {
         $connection = new MatrixConnection();
         $gateway = $this->bind($connection);
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $business = new \RuntimeException('business failure after confirmed discard');
 
         try {
@@ -860,15 +866,16 @@ final class TransactionFailureMatrixTest extends TestCase
         return $gateway;
     }
 
-    private function persistedRecord(EntityGateway $gateway): MatrixRecord
+    private function persistedRecord(): MatrixRecord
     {
         $record = new MatrixRecord();
         $record->body = 'committed';
         $record->save();
         self::assertSame(1, $record->revision);
-        self::assertSame($record, MatrixRecord::find(['id' => $record->id]));
-        // 清缓存确保失败后的 find 必须执行 SQL 检查而不是命中缓存；保留原实体强引用。
-        $gateway->clearCache(MatrixRecord::class);
+        $fresh = MatrixRecord::find(['id' => $record->id]);
+        self::assertNotSame($record, $fresh);
+        self::assertSame('committed', $fresh?->body);
+        self::assertSame(1, $fresh?->revision);
 
         return $record;
     }
@@ -915,7 +922,7 @@ final class TransactionFailureMatrixTest extends TestCase
                 Session::discard();
             }
         });
-        $record = $this->persistedRecord($gateway);
+        $record = $this->persistedRecord();
         $gateway->transaction(static function () use ($record): void {
             $record->body = 'committed transaction';
             $record->save();

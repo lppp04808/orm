@@ -110,7 +110,6 @@ final readonly class SqlPreview
         $this->assertWrite('conditional UPDATE');
         $clone = clone $this->builder;
         $clone->state->softDeleteMode = 'only';
-        $clone->state->cacheSoftDeleteMode = 'only';
 
         return $this->render($clone->buildUpdate([$field->property => null]));
     }

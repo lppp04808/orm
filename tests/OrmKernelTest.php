@@ -230,7 +230,7 @@ final class OrmKernelTest extends TestCase
 
     // —— 基础 CRUD ——
 
-    public function testCacheIdentityPreservesCompositeKeyBoundariesAndTypes(): void
+    public function testFindPreservesCompositeKeyBoundariesAndNormalizesBooleanKeys(): void
     {
         BoundaryKey::insertAll([
             ['left' => "a\0b", 'right' => 'c', 'label' => 'first'],
@@ -243,20 +243,21 @@ final class OrmKernelTest extends TestCase
         self::assertNotSame($first, $second);
 
         Flag::insertAll([['on' => true, 'label' => 'enabled']]);
-        $cached = Flag::find(['on' => true]);
+        $flag = Flag::find(['on' => true]);
         $sameBoolean = Flag::find(['on' => 1]);
-        self::assertSame($cached, $sameBoolean, '同一布尔主键规范化后必须复用缓存对象');
+        self::assertNotSame($flag, $sameBoolean);
+        self::assertSame('enabled', $sameBoolean?->label);
         $flagPdo = new PDO('sqlite::memory:');
         $flagPdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $flagPdo->exec('CREATE TABLE flag ("on" INTEGER NOT NULL PRIMARY KEY, label TEXT NOT NULL, created_at INTEGER NOT NULL)');
         $flagPdo->exec("INSERT INTO flag (\"on\", label, created_at) VALUES (1, 'other', 0)");
         Session::use(new EntityGateway(new PdoConnection($flagPdo)));
         try {
-            $cached->refresh();
-            self::fail('不同 Gateway 不得共享实体缓存');
+            $flag->refresh();
+            self::fail('不同 Gateway 不得刷新彼此绑定的实体');
         } catch (\InvalidArgumentException) {
         }
-        self::assertSame('enabled', $cached?->label);
+        self::assertSame('enabled', $flag?->label);
     }
 
     public function testSurrogateInsertFillsGeneratedKeyAndCastsTypes(): void
@@ -611,7 +612,7 @@ final class OrmKernelTest extends TestCase
             Asset::transaction(function () use ($asset): void {
                 $asset->delete();
                 $asset->save();
-                self::assertSame($asset, Asset::find(['user_id' => 9, 'key' => 'vip']));
+                self::assertNotSame($asset, Asset::find(['user_id' => 9, 'key' => 'vip']));
                 throw new \RuntimeException('rollback reinsert');
             });
         } catch (\RuntimeException $e) {
@@ -619,7 +620,7 @@ final class OrmKernelTest extends TestCase
         }
         self::assertFalse($asset->isNew());
         self::assertSame($baseline, $asset->takeOriginal());
-        self::assertSame($asset, Asset::find(['user_id' => 9, 'key' => 'vip']));
+        self::assertNotSame($asset, Asset::find(['user_id' => 9, 'key' => 'vip']));
         self::assertSame(5, Asset::find(['user_id' => 9, 'key' => 'vip'])?->val);
     }
 
@@ -634,7 +635,7 @@ final class OrmKernelTest extends TestCase
                 $entity->label = 'replacement';
                 $entity->save();
                 self::assertFalse($entity->isNew());
-                self::assertSame($entity, $this->findCompositeKey(7, 3));
+                self::assertNotSame($entity, $this->findCompositeKey(7, 3));
                 $entity->delete();
                 self::assertTrue($entity->isNew());
                 self::assertNull($this->findCompositeKey(7, 3));
@@ -648,7 +649,7 @@ final class OrmKernelTest extends TestCase
         self::assertFalse($entity->isNew());
         self::assertSame('committed', $entity->label);
         self::assertSame($baseline, $entity->takeOriginal());
-        self::assertSame($entity, $this->findCompositeKey(7, 3));
+        self::assertNotSame($entity, $this->findCompositeKey(7, 3));
         self::assertSame([['committed']], $this->pdo->query(
             'SELECT label FROM non_alphabetical_composite_key WHERE tenant_id = 7 AND app_id = 3',
         )->fetchAll(PDO::FETCH_NUM));
@@ -666,7 +667,6 @@ final class OrmKernelTest extends TestCase
                 $entity->delete();
                 $replacement = $this->compositeKeyEntity(9, 1, 'replacement');
                 $replacement->save();
-                $this->gateway->clearCache(NonAlphabeticalCompositeKey::class);
                 $duplicate = $this->findCompositeKey(9, 1);
                 self::assertNotNull($duplicate);
                 self::assertNotSame($replacement, $duplicate);
@@ -688,7 +688,7 @@ final class OrmKernelTest extends TestCase
             self::assertSame('committed', $restored->label);
             self::assertSame($baseline, $restored->takeOriginal());
         }
-        self::assertSame($entity, $this->findCompositeKey(9, 1));
+        self::assertNotSame($entity, $this->findCompositeKey(9, 1));
         self::assertSame([['committed']], $this->pdo->query(
             'SELECT label FROM non_alphabetical_composite_key WHERE tenant_id = 9 AND app_id = 1',
         )->fetchAll(PDO::FETCH_NUM));
@@ -702,8 +702,7 @@ final class OrmKernelTest extends TestCase
             NonAlphabeticalCompositeKey::transaction(function () use ($entity, &$queried): void {
                 $entity->save();
                 self::assertFalse($entity->isNew());
-                self::assertSame($entity, $this->findCompositeKey(8, 2));
-                $this->gateway->clearCache(NonAlphabeticalCompositeKey::class);
+                self::assertNotSame($entity, $this->findCompositeKey(8, 2));
                 $queried = $this->findCompositeKey(8, 2);
                 self::assertNotNull($queried);
                 self::assertNotSame($entity, $queried);
@@ -858,9 +857,7 @@ final class OrmKernelTest extends TestCase
         self::assertGreaterThan(0, $found->updated_at);
     }
 
-    // —— 缓存 ——
-
-    public function testCacheReturnsSameInstanceForSameIdentity(): void
+    public function testFindAlwaysReadsDatabaseAndReturnsIndependentInstances(): void
     {
         $a = new Asset();
         $a->user_id = 60;
@@ -868,12 +865,29 @@ final class OrmKernelTest extends TestCase
         $a->val = 1;
         $a->save();
 
-        $one = Asset::find(['user_id' => 60, 'key' => 'vip']);
-        $two = Asset::find(['user_id' => 60, 'key' => 'vip']);
-        self::assertSame($one, $two);
-
+        $key = ['user_id' => 60, 'key' => 'vip'];
+        $one = Asset::find($key);
+        self::assertNotNull($one);
+        self::assertNotSame($a, $one);
         $one->val = 9;
-        self::assertSame(9, $two->val);
+
+        $two = Asset::find($key);
+        self::assertNotSame($one, $two);
+        self::assertSame(1, $two?->val);
+
+        $this->pdo->exec("UPDATE asset SET val = 5 WHERE user_id = 60 AND key = 'vip'");
+        $three = Asset::find($key);
+        self::assertNotSame($two, $three);
+        self::assertSame(5, $three?->val);
+        self::assertSame(9, $one->val);
+        self::assertSame(1, $two?->val);
+        self::assertNotNull($three);
+        $reference = \WeakReference::create($three);
+        unset($three);
+        self::assertNull($reference->get());
+
+        $this->pdo->exec("DELETE FROM asset WHERE user_id = 60 AND key = 'vip'");
+        self::assertNull(Asset::find($key));
     }
 
     // —— 批量插入 Entity 对象 ——
@@ -1059,22 +1073,6 @@ final class OrmKernelTest extends TestCase
         $builder = Asset::query()->where('key', 'vip');
         self::assertCount(1, $builder->get());
         self::assertSame(1, Asset::query()->where('key', 'vip')->count());
-    }
-
-    // —— P2-4：RowCache LRU 去重 ——
-
-    public function testRowCacheSetDuplicateKeyKeepsLruOrder(): void
-    {
-        $a = new Asset();
-        $a->user_id = 1;
-        $a->key = 'vip';
-        $a->val = 1;
-        $a->save();
-
-        // 同一身份重复 set 不重复计 key；缓存命中正常
-        $one = Asset::find(['user_id' => 1, 'key' => 'vip']);
-        $two = Asset::find(['user_id' => 1, 'key' => 'vip']);
-        self::assertSame($one, $two);
     }
 
     // —— P2-5：quoteIdentifier 支持 schema ——

@@ -384,7 +384,11 @@ final class SoftDeleteVersionSafetyTest extends TestCase
         self::assertNull($record->deleted_at);
         self::assertSame(1, $record->revision);
         self::assertSame($recordOriginal, $record->takeOriginal());
-        self::assertSame($record, SoftDeleteVersionRecord::find(['id' => $record->id]));
+        $fresh = SoftDeleteVersionRecord::find(['id' => $record->id]);
+        self::assertNotNull($fresh);
+        self::assertNotSame($record, $fresh);
+        self::assertSame($record->revision, $fresh->revision);
+        self::assertNull($fresh->deleted_at);
         self::assertSame(1, $this->versionDatabaseRow($record->id)['revision']);
         self::assertNull($this->versionDatabaseRow($record->id)['deleted_at']);
 
@@ -405,12 +409,10 @@ final class SoftDeleteVersionSafetyTest extends TestCase
         self::assertSame($deletedOriginal, $record->takeOriginal());
         self::assertSame(2, $this->versionDatabaseRow($record->id)['revision']);
         self::assertNotNull($this->versionDatabaseRow($record->id)['deleted_at']);
-        $cache = new \ReflectionProperty(EntityGateway::class, 'cache');
-        $cached = $cache->getValue($this->gateway)->get(SoftDeleteVersionRecord::class, ['id' => $record->id]);
-        self::assertSame($record, $cached, '回滚后的 canonical 缓存对象');
         self::assertNull(SoftDeleteVersionRecord::find(['id' => $record->id]));
         $visible = SoftDeleteVersionRecord::query()->withTrashed()->where('id', $record->id)->first();
         self::assertNotNull($visible);
+        self::assertNotSame($record, $visible);
         self::assertSame(2, $visible->revision);
         self::assertNotNull($visible->deleted_at);
         self::assertSame(1, $other->revision);
@@ -554,7 +556,11 @@ final class SoftDeleteVersionSafetyTest extends TestCase
             self::assertSame('rollback live soft delete', $e->getMessage());
         }
         $this->assertVersionState($record, 7, false, $original);
-        self::assertSame($record, SoftDeleteVersionRecord::find(['id' => $record->id]));
+        $fresh = SoftDeleteVersionRecord::find(['id' => $record->id]);
+        self::assertNotNull($fresh);
+        self::assertNotSame($record, $fresh);
+        self::assertSame($record->revision, $fresh->revision);
+        self::assertNull($fresh->deleted_at);
         $this->assertVersionDatabaseRow($id, 'delete winner', 7, true);
 
         $record->delete();

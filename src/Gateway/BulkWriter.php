@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Pixiaoka\Orm\Gateway;
 
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Cast\Caster;
 use Pixiaoka\Orm\Entity;
 use Pixiaoka\Orm\Exception\IdentityException;
@@ -17,12 +16,12 @@ use Pixiaoka\Orm\Query\Builder;
 final readonly class BulkWriter
 {
     public function __construct(
-        private Connection         $connection,
-        private MetadataReader     $metadata,
-        private Caster             $caster,
-        private RowCache           $cache,
-        private SqlExecutor        $executor,
-        private TransactionManager $transactions,
+        private Connection            $connection,
+        private MetadataReader        $metadata,
+        private Caster                $caster,
+        private EntityIdentityTracker $identities,
+        private SqlExecutor           $executor,
+        private TransactionManager    $transactions,
     ) {
     }
 
@@ -30,10 +29,10 @@ final readonly class BulkWriter
      * @param EntityGateway $gateway
      * @param class-string<Entity> $class
      * @param list<Entity|array<string, mixed>> $rows
-     * @param callable(Entity, bool=, string=): void $cacheSet
+     * @param callable(Entity): void $trackEntity
      * @throws \Throwable
      */
-    public function batchInsert(EntityGateway $gateway, string $class, array $rows, callable $cacheSet): void
+    public function batchInsert(EntityGateway $gateway, string $class, array $rows, callable $trackEntity): void
     {
         if ($rows === []) {
             return;
@@ -90,12 +89,12 @@ final readonly class BulkWriter
             }
             ksort($prepared);
             $this->gatewayTransaction($gateway, function () use (
-                $gateway, $meta, $prepared, $generated, $entities, $cacheSet,
+                $gateway, $meta, $prepared, $generated, $entities, $trackEntity,
             ): void {
                 foreach ($prepared as $index => $values) {
                     $ids = $this->executeBatchChunk($meta, $generated, [], [$values]);
                     if (isset($entities[$index])) {
-                        $this->publishBatchEntity($gateway, $entities[$index], $meta, $generated, $ids[0] ?? null, $cacheSet);
+                        $this->publishBatchEntity($gateway, $entities[$index], $meta, $generated, $ids[0] ?? null, $trackEntity);
                     }
                 }
             });
@@ -127,7 +126,7 @@ final readonly class BulkWriter
         // SQL 严格保留原始混批行序。所有分块共享一个事务边界，
         // 任一条 SQL 失败都不能留下已提交的前置分块。
         $this->gatewayTransaction($gateway, function () use (
-            $gateway, $meta, $prepared, $fieldList, $generated, $entities, $cacheSet,
+            $gateway, $meta, $prepared, $fieldList, $generated, $entities, $trackEntity,
         ): void {
             $chunkSize = max(1, min(500, intdiv(65535, max(1, count($fieldList)))));
             $generatedIds = [];
@@ -138,7 +137,7 @@ final readonly class BulkWriter
                 }
             }
             foreach ($entities as $index => $row) {
-                $this->publishBatchEntity($gateway, $row, $meta, $generated, $generatedIds[$index] ?? null, $cacheSet);
+                $this->publishBatchEntity($gateway, $row, $meta, $generated, $generatedIds[$index] ?? null, $trackEntity);
             }
         });
     }
@@ -215,14 +214,14 @@ final readonly class BulkWriter
         return $resolved;
     }
 
-    /** @param callable(Entity, bool=, string=): void $cacheSet SQL 成功后才发布实体身份与缓存。 */
+    /** @param callable(Entity): void $trackEntity SQL 成功后才跟踪实体身份。 */
     private function publishBatchEntity(
         EntityGateway $gateway,
         Entity $row,
         ModelMeta $meta,
         ?FieldMeta $generated,
         ?string $id,
-        callable $cacheSet,
+        callable $trackEntity,
     ): void {
         // 自动事务在预检后才开始，必须在生成键回填及持久化状态改变前登记新实体基线。
         $this->transactions->rememberEntity($row);
@@ -233,8 +232,7 @@ final readonly class BulkWriter
             $row->{$generated->property} = $this->caster->toPhp($meta->class, $generated, $id);
         }
         $row->markPersisted($gateway);
-        $cacheSet($row, true);
-        $this->transactions->rememberEntity($row);
+        $trackEntity($row);
         $row->afterSave();
         $row->afterInsert();
         $gateway->assertPersistedIdentity($row);
@@ -308,10 +306,7 @@ final readonly class BulkWriter
     {
         $builder->gateway()->assertConditionalWrite($builder->modelClass(), 'conditional UPDATE');
         $query = $builder->buildUpdate($values);
-        $affected = $this->executor->execute($query['sql'], $query['params'], $builder->modelClass());
-        $this->cache->clearClass($this->metadata->read($builder->modelClass())->class);
-
-        return $affected;
+        return $this->executor->execute($query['sql'], $query['params'], $builder->modelClass());
     }
 
     /** @internal 运算符由 Builder 和 SQL 编译器再次校验，不接受外部 SQL 片段。 */
@@ -325,20 +320,16 @@ final readonly class BulkWriter
         $meta = $this->metadata->read($builder->modelClass());
         $builder->gateway()->assertConditionalWrite($builder->modelClass(), 'conditional UPDATE');
         $query = $builder->buildDeltaUpdate($column, $operator, $amount, $extra);
-        $affected = $this->executor->execute($query['sql'], $query['params'], $meta->class);
-        $this->cache->clearClass($meta->class);
-
-        return $affected;
+        return $this->executor->execute($query['sql'], $query['params'], $meta->class);
     }
 
     /**
      * @param EntityGateway $gateway
      * @param Builder $builder
-     * @param callable(Entity, bool=, string=): void $cacheSet 批量恢复只同步实际命中的已交付实体。
      * @return int
      * @throws \Throwable
      */
-    public function executeRestore(EntityGateway $gateway, Builder $builder, callable $cacheSet): int
+    public function executeRestore(EntityGateway $gateway, Builder $builder): int
     {
         $meta = $this->metadata->read($builder->modelClass());
         $field = $meta->softDeleteField()
@@ -351,8 +342,6 @@ final readonly class BulkWriter
             foreach ($known as $entity) {
                 $entity->{$field->property} = null;
                 $entity->markPersisted($gateway);
-                $this->transactions->rememberEntity($entity);
-                $cacheSet($entity);
             }
         }
 
@@ -381,53 +370,55 @@ final readonly class BulkWriter
                 foreach ($known as $entity) {
                     $entity->{$softDelete->property} = $deletedAt;
                     $entity->markPersisted($gateway);
-                    $identity = $this->cache->knownIdentity($entity);
-                    if ($identity !== null) {
-                        $this->cache->clear($class, $identity);
-                    }
                 }
             }
 
             return $affected;
         }
         $query = $builder->buildDelete();
+        $identities = $this->identities->identities($class);
+        if ($identities === []) {
+            return $this->executor->execute($query['sql'], $query['params'], $class);
+        }
         if ($this->connection->supportsReturning()) {
             $sql = $query['sql'] . ' RETURNING ' . implode(', ', array_map(
                 $this->quote(...),
                 $meta->primaryColumns(),
             ));
             $deleted = $this->executor->queryAll($sql, $query['params'], $class);
-            $this->cache->clearDeleted($class, $this->normalizeIdentities($meta, $deleted));
+            $this->markDeleted($class, $this->normalizeIdentities($meta, $deleted));
 
             return count($deleted);
         }
 
-        // MySQL 没有 DELETE ... RETURNING。按已缓存主键做一次受限预查，
-        // 成功后只失效候选身份；并发插入/更新与缓存一致性边界见使用文档。
-        $candidates = $this->deletedIdentityQuery($meta, $builder);
-        $deleted = $candidates === null
-            ? []
-            : $this->executor->queryAll($candidates['sql'], $candidates['params'], $class);
+        // MySQL 没有 DELETE ... RETURNING，用存活实体的主键限制预查范围。
+        $candidates = $this->matchingIdentityQuery($meta, $builder, $identities);
+        $deleted = $this->executor->queryAll($candidates['sql'], $candidates['params'], $class);
         $affected = $this->executor->execute($query['sql'], $query['params'], $class);
         if ($affected > 0) {
-            $this->cache->clearDeleted($class, $this->normalizeIdentities($meta, $deleted));
+            $this->markDeleted($class, $this->normalizeIdentities($meta, $deleted));
         }
 
         return $affected;
     }
 
-    /**
-     * MySQL 回退：只选取当前缓存中、且符合 DELETE 条件的候选主键，不扫描整表。
-     * 原始 DELETE 已提前构建，预查阶段能再被拒绝，就不会执行任何写操作。
-     *
-     * @return array{sql: string, params: array<string, mixed>}|null
-     */
-    private function deletedIdentityQuery(ModelMeta $meta, Builder $builder): ?array
+    /** @param list<array<string, int|float|string|bool|null>> $identities */
+    private function markDeleted(string $class, array $identities): void
     {
-        $identities = $this->cache->identities($meta->class);
-        if ($identities === []) {
-            return null;
+        foreach ($identities as $identity) {
+            $this->transactions->recordDeletedIdentity($class, $identity);
         }
+        $this->identities->markDeleted($class, $identities);
+    }
+
+    /**
+     * 只选取存活实体中符合写入条件的候选主键。
+     *
+     * @param non-empty-list<array<string, int|float|string|bool|null>> $identities
+     * @return array{sql: string, params: array<string, mixed>}
+     */
+    private function matchingIdentityQuery(ModelMeta $meta, Builder $builder, array $identities): array
+    {
         $primary = $meta->primaryColumns();
         $sets = [];
         $params = [];
@@ -435,7 +426,7 @@ final readonly class BulkWriter
         foreach ($identities as $identity) {
             $parts = [];
             foreach ($primary as $column) {
-                $name = 'cached_' . $index++;
+                $name = 'tracked_' . $index++;
                 $parts[] = $this->quote($column) . ' = :' . $name;
                 $params[$name] = $identity[$column];
             }
@@ -455,18 +446,20 @@ final readonly class BulkWriter
      */
     private function knownMatchingEntities(ModelMeta $meta, Builder $builder): array
     {
-        $candidates = $this->deletedIdentityQuery($meta, $builder);
-        $rows = $candidates === null
-            ? []
-            : $this->executor->queryAll($candidates['sql'], $candidates['params'], $meta->class);
+        $identities = $this->identities->identities($meta->class);
+        if ($identities === []) {
+            return [];
+        }
+        $candidates = $this->matchingIdentityQuery($meta, $builder, $identities);
+        $rows = $this->executor->queryAll($candidates['sql'], $candidates['params'], $meta->class);
         $keys = [];
         foreach ($this->normalizeIdentities($meta, $rows) as $identity) {
-            $keys[RowCache::key($meta->class, $identity)] = true;
+            $keys[EntityIdentityTracker::key($meta->class, $identity)] = true;
         }
         $entities = [];
-        foreach ($this->cache->knownEntities($meta->class) as $entity) {
-            $identity = $this->cache->knownIdentity($entity);
-            if ($identity !== null && isset($keys[RowCache::key($meta->class, $identity)])) {
+        foreach ($this->identities->knownEntities($meta->class) as $entity) {
+            $identity = $this->identities->knownIdentity($entity);
+            if ($identity !== null && isset($keys[EntityIdentityTracker::key($meta->class, $identity)])) {
                 $this->transactions->rememberEntity($entity);
                 $entities[] = $entity;
             }
@@ -475,7 +468,11 @@ final readonly class BulkWriter
         return $entities;
     }
 
-    /** 将驱动返回的主键值按缓存写入时的同一路径规范化（bool/enum/int 等）。 */
+    /**
+     * 将驱动返回的主键值规范化为持久化身份（bool/enum/int 等）。
+     *
+     * @return list<array<string, int|float|string|bool|null>>
+     */
     private function normalizeIdentities(ModelMeta $meta, array $rows): array
     {
         $identities = [];
@@ -635,10 +632,7 @@ final readonly class BulkWriter
                 $sql .= ' DO UPDATE SET ' . implode(', ', $sets);
             }
         }
-        $affected = $this->executor->execute($sql, $params, $meta->class);
-        $this->cache->clearClass($class);
-
-        return $affected;
+        return $this->executor->execute($sql, $params, $meta->class);
     }
 
     private function fillVersion(Entity $entity, ModelMeta $meta): void

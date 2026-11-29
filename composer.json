@@ -1,6 +1,6 @@
 {
     "name": "pixiaoka/orm",
-    "description": "Annotation-driven Active Record ORM for PHP 8.3+. Zero framework dependency. PDO based. Supports composite primary keys, strict type casting at the boundary, dirty tracking, lifecycle hooks, row cache, transactions, coroutine-safe sessions.",
+    "description": "Annotation-driven Active Record ORM for PHP 8.3+. Zero framework dependency. PDO based. Supports composite primary keys, strict type casting at the boundary, dirty tracking, lifecycle hooks, weak entity identity tracking, transactions, coroutine-safe sessions.",
     "type": "library",
     "license": "MIT",
     "bin": [

@@ -230,7 +230,6 @@ function ormTimes(PDO $pdo): array
             $started = hrtime(true);
             $found = [];
             for ($id = 1; $id <= 500; $id++) {
-                StatementCacheItem::flushCache();
                 $item = StatementCacheItem::find(['id' => $id]);
                 if (!$item instanceof StatementCacheItem || $item->name !== 'Item ' . $id || $item->amount !== 0.0) {
                     throw new RuntimeException('Unexpected entity result.');

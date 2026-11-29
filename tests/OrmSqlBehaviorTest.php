@@ -19,7 +19,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * SQL 生成结构断言 + 网关运行时行为专项测试。
  * 覆盖：build()/countSql() 生成的 SQL 字符串、占位符与参数、
- * 大批量插入分块、缓存淘汰、事务嵌套行为、delete 未命中、hydrate 缺列、Fiber 隔离。
+ * 大批量插入分块、事务嵌套与回滚、delete 未命中、hydrate 缺列、Fiber 隔离。
  */
 final class OrmSqlBehaviorTest extends TestCase
 {
@@ -168,7 +168,7 @@ final class OrmSqlBehaviorTest extends TestCase
         $item = $this->makeItem(1, 'A');
         $item->save();
 
-        // 另一个进程删掉了这行——本地缓存还在，直接 delete 不会命中 1 行
+        // 模拟行从其他写入路径删除，调用方仍持有原实体。
         $this->pdo->exec('DELETE FROM item');
 
         $this->expectException(IdentityException::class);
@@ -264,27 +264,33 @@ final class OrmSqlBehaviorTest extends TestCase
         self::assertSame(0, Item::query()->count());
     }
 
-    public function testRollbackClearsOnlyTxnWrittenCacheKeys(): void
+    public function testFindReflectsRollbackAndPreservesRowsWrittenOutsideTransaction(): void
     {
-        // 事务外先放一行进缓存
         $outer = $this->makeItem(31, 'O');
         $outer->save();
-        $cachedOuter = Item::find(['id' => $outer->id]);
-        self::assertNotNull($cachedOuter);
+        $before = Item::find(['id' => $outer->id]);
+        self::assertSame('O', $before?->sku);
+        $inside = $this->makeItem(32, 'T');
+        $insideId = null;
 
         try {
-            Item::transaction(function (): void {
-                $this->makeItem(32, 'T')->save();
-                // 事务内写入的行已进缓存
-                self::assertNotNull(Item::find(['user_id' => 32]));
+            Item::transaction(static function () use ($inside, &$insideId): void {
+                $inside->save();
+                $insideId = $inside->id;
+                self::assertSame('T', Item::find(['id' => $insideId])?->sku);
                 throw new \RuntimeException('boom');
             });
-        } catch (\RuntimeException) {
+            self::fail('事务必须回滚');
+        } catch (\RuntimeException $e) {
+            self::assertSame('boom', $e->getMessage());
         }
 
-        // 回滚只清事务内写入的 key：外层那行缓存仍在（同实例）
-        $again = Item::find(['id' => $outer->id]);
-        self::assertSame($cachedOuter, $again);
+        self::assertNotNull($insideId);
+        self::assertTrue($inside->isNew());
+        self::assertNull(Item::find(['id' => $insideId]));
+        $after = Item::find(['id' => $outer->id]);
+        self::assertSame('O', $after?->sku);
+        self::assertNotSame($before, $after);
     }
 
     public function testFiberIsolatedTransactions(): void

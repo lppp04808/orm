@@ -354,18 +354,20 @@ final class OrmRelationQueryTest extends TestCase
         self::assertSame(2, (int) $this->pdo->query('SELECT COUNT(*) FROM relq_customer')->fetchColumn());
     }
 
-    public function testCountsLeaveCanonicalEntitiesAndRetryDoesNotMutateConstraints(): void
+    public function testCountsLeaveHeldEntitiesUnchangedAndRetryDoesNotMutateConstraints(): void
     {
         $customer = RelQueryCustomer::find(['id' => 1]);
         $original = $customer->takeOriginal();
         $customer->name = 'local-dirty';
         $rows = RelQueryCustomer::query()->withCount('orders')->rows();
         self::assertSame(3, $rows[0]['orders_count']);
-        self::assertSame($customer, RelQueryCustomer::find(['id' => 1]));
+        $fresh = RelQueryCustomer::find(['id' => 1]);
+        self::assertNotSame($customer, $fresh);
+        self::assertSame($original, $fresh->takeOriginal());
         self::assertSame('local-dirty', $customer->name);
         self::assertSame($original, $customer->takeOriginal());
         self::assertFalse($customer->relationLoaded('orders'));
-        self::assertSame(2, $this->selects);
+        self::assertSame(3, $this->selects);
 
         $query = RelQueryCustomer::query()->whereHas('orders', static function (Builder $q): void {
             $q->where('status', 'paid');
@@ -384,7 +386,7 @@ final class OrmRelationQueryTest extends TestCase
             static fn (Builder $q): Builder => $q->where('status', 'paid'),
         );
         self::assertSame($stable->build(), $stable->build());
-        self::assertSame(2, $this->selects);
+        self::assertSame(3, $this->selects);
     }
 
     public function testReservedAliasesAndConstraintExceptionsCannotHideInvalidPlans(): void

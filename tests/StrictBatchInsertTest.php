@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Tests\Pixiaoka\Orm;
 
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Exception\TransactionException;
 use Pixiaoka\Orm\Gateway\Connection;
 use Pixiaoka\Orm\Gateway\DriverAwareConnection;
@@ -132,7 +131,7 @@ final class StrictBatchInsertTest extends TestCase
         }
     }
 
-    public function testTopLevelCommitFailureRetainsPublishedBatchStateAndFlushesCache(): void
+    public function testTopLevelCommitFailureRetainsPublishedBatchStateAndPoisonsConnection(): void
     {
         $connection = new BatchCommitFailureConnection(new PdoConnection($this->pdo));
         $gateway = new EntityGateway($connection);
@@ -159,10 +158,6 @@ final class StrictBatchInsertTest extends TestCase
             self::assertSame(1, $row->afterInserts);
             self::assertSame($index === 0 ? 'first' : 'second', $row->takeOriginal()['body']);
         }
-        $cache = (new \ReflectionProperty(EntityGateway::class, 'cache'))->getValue($gateway);
-        self::assertInstanceOf(RowCache::class, $cache);
-        self::assertSame([], $cache->transactionSnapshot()['items']);
-        self::assertSame([], $cache->known());
 
         try {
             BatchGeneratedRecord::find(['id' => $first->id]);

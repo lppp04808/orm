@@ -419,7 +419,7 @@ function benchmarkLoadArticles(int $count): array
 }
 
 /** @return array<string, BenchmarkCase> */
-function benchmarkCases(int $rows, string $driver): array
+function benchmarkCases(int $rows): array
 {
     $cases = [];
 
@@ -458,76 +458,53 @@ function benchmarkCases(int $rows, string $driver): array
     );
     $cases['get'] = $case;
 
-    $case = new BenchmarkCase(
-        'PDO fetch by PK (baseline, 500)', 500, 'rows/s',
-        static function (BenchmarkCase $case, EntityGateway $gateway, PDO $pdo): int {
-            $statement = $pdo->prepare('SELECT * FROM ' . BenchAuthor::table() . ' WHERE id = ?');
-            $found = [];
-            for ($id = 1; $id <= 500; $id++) {
-                $statement->execute([$id]);
-                $row = $statement->fetch(PDO::FETCH_ASSOC);
-                if ($row === false) {
-                    throw new RuntimeException('PDO primary-key fetch missed a fixture row.');
+    foreach (['find_distinct' => false, 'find_repeated' => true] as $key => $sameKey) {
+        $label = $sameKey ? 'one PK repeated 500 times' : '500 distinct PKs';
+        $baseline = 'pdo_' . $key;
+        $cases[$baseline] = new BenchmarkCase(
+            'PDO fetch by PK (baseline, ' . $label . ')', 500, 'ops/s',
+            static function (BenchmarkCase $case, EntityGateway $gateway, PDO $pdo) use ($sameKey): int {
+                $statement = $pdo->prepare('SELECT * FROM ' . BenchAuthor::table() . ' WHERE id = ?');
+                $found = [];
+                for ($operation = 1; $operation <= $case->work; $operation++) {
+                    $statement->execute([$sameKey ? 1 : $operation]);
+                    $row = $statement->fetch(PDO::FETCH_ASSOC);
+                    if ($row === false) {
+                        throw new RuntimeException('PDO primary-key fetch missed a fixture row.');
+                    }
+                    $found[] = $row;
                 }
-                $found[] = $row;
-            }
-            $case->payload = $found;
+                $case->payload = $found;
 
-            return count($found);
-        },
-    );
-    $cases['pdo_find'] = $case;
-
-    $case = new BenchmarkCase(
-        'Entity::find() (cache miss, 500)', 500, 'ops/s',
-        static function (BenchmarkCase $case): int {
-            $found = [];
-            for ($id = 1; $id <= 500; $id++) {
-                BenchAuthor::flushCache();
-                $author = BenchAuthor::find(['id' => $id]);
-                if (!$author instanceof BenchAuthor) {
-                    throw new RuntimeException('Cache-miss find() missed a fixture row.');
+                return count($found);
+            },
+        );
+        $cases[$key] = new BenchmarkCase(
+            'Entity::find() (' . $label . ')', 500, 'ops/s',
+            static function (BenchmarkCase $case) use ($sameKey): int {
+                $found = [];
+                for ($operation = 1; $operation <= $case->work; $operation++) {
+                    $author = BenchAuthor::find(['id' => $sameKey ? 1 : $operation]);
+                    if (!$author instanceof BenchAuthor) {
+                        throw new RuntimeException('Entity::find() missed a fixture row.');
+                    }
+                    $found[] = $author;
                 }
-                $found[] = $author;
-            }
-            $case->payload = $found;
+                $case->payload = $found;
 
-            return count($found);
-        },
-        baseline: 'pdo_find',
-    );
-    $cases['find_miss'] = $case;
-
-    $case = new BenchmarkCase(
-        'Entity::find() (RowCache hit, 500)', 500, 'ops/s',
-        static function (BenchmarkCase $case): int {
-            $found = [];
-            for ($id = 1; $id <= 500; $id++) {
-                $author = BenchAuthor::find(['id' => $id]);
-                if (!$author instanceof BenchAuthor) {
-                    throw new RuntimeException('RowCache-hit find() missed a fixture row.');
+                return count($found);
+            },
+            after: $sameKey ? static function (BenchmarkCase $case): void {
+                $identities = array_map(spl_object_id(...), $case->payload);
+                if (count(array_unique($identities)) !== $case->work) {
+                    throw new RuntimeException('Repeated find() returned the same entity instance.');
                 }
-                $found[] = $author;
-            }
-            $case->payload = $found;
-
-            return count($found);
-        },
-        prepare: static function (): void {
-            for ($id = 1; $id <= 500; $id++) {
-                if (!BenchAuthor::find(['id' => $id]) instanceof BenchAuthor) {
-                    throw new RuntimeException('RowCache warmup missed a fixture row.');
-                }
-            }
-        },
-        baseline: 'pdo_find',
-    );
-    $cases['find_hit'] = $case;
+            } : null,
+            baseline: $baseline,
+        );
+    }
 
     foreach ([500, 1000] as $relationRows) {
-        if ($driver === 'sqlite' && $relationRows === 1000) {
-            continue;
-        }
         $case = new BenchmarkCase(
             'PDO two-query relation (baseline, ' . $relationRows . ')', $relationRows, 'authors/s',
             static function (BenchmarkCase $case, EntityGateway $gateway, PDO $pdo) use ($relationRows): int {
@@ -668,7 +645,8 @@ function benchmarkIteration(PDO $pdo, BenchmarkCase $case, bool $listener): arra
     $queries = 0;
     $affectedRows = null;
     $timed = false;
-    $gateway = new EntityGateway(new PdoConnection($pdo));
+    $connection = new PdoConnection($pdo);
+    $gateway = new EntityGateway($connection);
     $unsubscribe = null;
     if ($listener) {
         $unsubscribe = $gateway->subscribe(static function (Event $event) use (&$queries, &$affectedRows, &$timed): void {
@@ -681,12 +659,15 @@ function benchmarkIteration(PDO $pdo, BenchmarkCase $case, bool $listener): arra
         });
     }
     Session::use($gateway);
-    if ($case->write && !$pdo->beginTransaction()) {
-        throw new RuntimeException('Unable to isolate a write benchmark in a transaction.');
-    }
-
-    $sample = new BenchmarkSample(0.0, 0, 0, 0);
+    $begun = false;
     try {
+        if ($case->write) {
+            // Bulk writes use this adapter for their nested transaction as well.
+            $begun = $connection->beginTransaction();
+            if (!$begun) {
+                throw new RuntimeException('Unable to isolate a write benchmark in a transaction.');
+            }
+        }
         $case->prepare($gateway, $pdo);
         gc_collect_cycles();
         $memory = memory_get_usage();
@@ -704,14 +685,17 @@ function benchmarkIteration(PDO $pdo, BenchmarkCase $case, bool $listener): arra
         }
         $sample = new BenchmarkSample($elapsed, $memoryDelta, $peakDelta, $queries);
     } finally {
-        $unsubscribe?->__invoke();
-        if ($case->write && $pdo->inTransaction()) {
-            $pdo->rollBack();
+        try {
+            $unsubscribe?->__invoke();
+            if ($begun && !$connection->forceRollback()) {
+                throw new RuntimeException('Unable to roll back the write benchmark transaction.');
+            }
+        } finally {
+            $case->cleanup();
+            Session::discard();
+            unset($gateway, $unsubscribe, $connection);
+            gc_collect_cycles();
         }
-        $case->cleanup();
-        Session::discard();
-        unset($gateway, $unsubscribe);
-        gc_collect_cycles();
     }
 
     return ['sample' => $sample, 'work' => $case->work, 'affectedRows' => $affectedRows];
@@ -887,51 +871,46 @@ echo "Each round uses a new EntityGateway. Memory is the per-round delta; peak i
 echo "Memory and peak columns show the median across rounds; SQL/op uses a separate timed validation pass.\n";
 echo "Rows/op is n/a when a driver does not report affected rows (for example, INSERT RETURNING).\n";
 echo "Listener comparisons repeat the same cases with one counter and subtract the unobserved median.\n";
-echo "The PDO relation reference performs two queries; cache-hit PDO references still execute SQL.\n";
-if ($driver === 'sqlite') {
-    echo "SQLite eager loading is limited to 500 parents; its 1000-parent case is skipped explicitly.\n";
-}
+echo "The PDO relation reference performs two queries. Each primary-key read executes SQL.\n";
 echo "\n";
 
 try {
-$cases = benchmarkCases($rows, $driver);
+$cases = benchmarkCases($rows);
 $results = [];
-$readCases = ['pdo_fetch', 'rows', 'get', 'pdo_find', 'find_miss', 'find_hit', 'pdo_relation_500', 'relation_500'];
-if ($driver !== 'sqlite') {
-    array_push($readCases, 'pdo_relation_1000', 'relation_1000');
-}
+$readCases = ['pdo_fetch', 'rows', 'get', 'pdo_find_distinct', 'find_distinct', 'pdo_find_repeated', 'find_repeated',
+    'pdo_relation_500', 'relation_500', 'pdo_relation_1000', 'relation_1000'];
 foreach ($readCases as $key) {
     $results[$key] = benchmark($pdo, $cases[$key], $rounds, $warmup)['result'];
 }
-if ($results['find_hit']->queries !== [0]) {
-    throw new RuntimeException('The RowCache-hit benchmark unexpectedly executed SQL.');
+foreach (['find_distinct', 'find_repeated'] as $key) {
+    if ($results[$key]->queries !== [$cases[$key]->work]) {
+        throw new RuntimeException($cases[$key]->name . ' did not execute one query per lookup.');
+    }
 }
 
 echo "## Reads and hydration\n\n";
 benchmarkPrintReadTable($results, $readCases);
-if ($driver !== 'sqlite') {
-    echo "\n## Eager-loading scale comparison (500 → 1000)\n\n";
-    echo "| Path | Median ratio | Throughput change | Memory ratio | SQL/round |\n";
-    echo "|---|---:|---:|---:|---:|\n";
-    foreach (['pdo_relation', 'relation'] as $prefix) {
-        $small = $results[$prefix . '_500'];
-        $large = $results[$prefix . '_1000'];
-        $smallMedian = $small->medianMilliseconds();
-        $largeMedian = $large->medianMilliseconds();
-        $smallThroughput = $small->case->work / $smallMedian;
-        $largeThroughput = $large->case->work / $largeMedian;
-        $sql = $prefix === 'pdo_relation'
-            ? '2'
-            : implode('/', array_unique(array_merge($small->queries, $large->queries)));
-        printf(
-            "| %s | %.2f× | %+.1f%% | %.2f× | %s |\n",
-            $prefix === 'pdo_relation' ? 'PDO two-query relation' : "ORM with('articles')",
-            $largeMedian / $smallMedian,
-            ($largeThroughput / $smallThroughput - 1) * 100,
-            $large->medianMemory() / max(1, $small->medianMemory()),
-            $sql,
-        );
-    }
+echo "\n## Eager-loading scale comparison (500 → 1000)\n\n";
+echo "| Path | Median ratio | Throughput change | Memory ratio | SQL/round |\n";
+echo "|---|---:|---:|---:|---:|\n";
+foreach (['pdo_relation', 'relation'] as $prefix) {
+    $small = $results[$prefix . '_500'];
+    $large = $results[$prefix . '_1000'];
+    $smallMedian = $small->medianMilliseconds();
+    $largeMedian = $large->medianMilliseconds();
+    $smallThroughput = $small->case->work / $smallMedian;
+    $largeThroughput = $large->case->work / $largeMedian;
+    $sql = $prefix === 'pdo_relation'
+        ? '2'
+        : implode('/', array_unique(array_merge($small->queries, $large->queries)));
+    printf(
+        "| %s | %.2f× | %+.1f%% | %.2f× | %s |\n",
+        $prefix === 'pdo_relation' ? 'PDO two-query relation' : "ORM with('articles')",
+        $largeMedian / $smallMedian,
+        ($largeThroughput / $smallThroughput - 1) * 100,
+        $large->medianMemory() / max(1, $small->medianMemory()),
+        $sql,
+    );
 }
 
 $writeResults = [];
@@ -944,9 +923,10 @@ if ($writeResults['noop_save']['result']->queries !== [0]) {
 echo "\n## Writes\n\n";
 benchmarkPrintWriteTable($writeResults);
 
-$missWithListener = benchmark($pdo, $cases['find_miss'], $rounds, $warmup, true)['result'];
+$findWithListener = benchmark($pdo, $cases['find_distinct'], $rounds, $warmup, true)['result'];
 $incrementWithListener = benchmark($pdo, $cases['increment'], $rounds, $warmup, true)['result'];
-if (array_unique($missWithListener->queries) !== [500] || array_unique($incrementWithListener->queries) !== [200]) {
+if (array_unique($findWithListener->queries) !== [$cases['find_distinct']->work]
+    || array_unique($incrementWithListener->queries) !== [$cases['increment']->work]) {
     throw new RuntimeException('The observability listener did not observe the expected query counts.');
 }
 
@@ -954,7 +934,7 @@ echo "\n## Observability listener overhead\n\n";
 echo "One lightweight SqlEvent counter listener. The unobserved and observed cases use identical operations.\n\n";
 echo "| Scenario | Without listener median / P95 (ms) | With listener median / P95 (ms) | Δ median (ms) | Overhead (µs/query) |\n";
 echo "|---|---:|---:|---:|---:|\n";
-benchmarkPrintObservability('find() cache miss (500)', [$results['find_miss'], $missWithListener]);
+benchmarkPrintObservability($cases['find_distinct']->name, [$results['find_distinct'], $findWithListener]);
 benchmarkPrintObservability('increment() (200)', [$writeResults['increment']['result'], $incrementWithListener]);
 
 echo "\nBenchmark completed successfully.\n";

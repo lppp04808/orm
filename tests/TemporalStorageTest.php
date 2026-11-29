@@ -241,7 +241,12 @@ final class TemporalStorageTest extends TestCase
         $found->atMicros = new DateTimeImmutable('2026-11-24 10:07:53.123456', new DateTimeZone('+08:00'));
         $found->save();
         self::assertSame($queriesBeforeSave, $queries, 'An equal instant with a display format must not issue SQL');
-        self::assertSame($found, TemporalStorageRecord::find(['id' => 1]), 'Display formatting must not alter RowCache identity');
+        $fresh = TemporalStorageRecord::find(['id' => 1]);
+        self::assertNotNull($fresh);
+        self::assertNotSame($found, $fresh);
+        self::assertSame($queriesBeforeSave + 1, $queries);
+        self::assertSame('2026-11-24 02:07:53.123456', $fresh->atMicros->format('Y-m-d H:i:s.u'));
+        self::assertSame('2026-11-23 18:07:53 PST', $fresh->toArray()['at_micros']);
         $unsubscribe();
     }
 

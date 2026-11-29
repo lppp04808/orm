@@ -175,7 +175,6 @@ final class SqlPreviewTest extends TestCase
         self::assertStringContainsString('IS NULL', $restorablePreview->get());
         self::assertSame($restorableBefore, $restorable->build());
         self::assertSame('default', $restorable->state->softDeleteMode);
-        self::assertSame('default', $restorable->state->cacheSoftDeleteMode);
     }
 
     public function testVersionedModelRejectsAllConditionalWritePreviews(): void

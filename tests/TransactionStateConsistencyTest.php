@@ -271,7 +271,6 @@ final class TransactionStateConsistencyTest extends TestCase
         $record = new MatrixRecord();
         $record->body = 'committed';
         $record->save();
-        $gateway->clearCache(MatrixRecord::class);
         $business = new \DomainException('inner business failure');
 
         try {
@@ -319,7 +318,6 @@ final class TransactionStateConsistencyTest extends TestCase
         $record = new MatrixRecord();
         $record->body = 'committed';
         $record->save();
-        $gateway->clearCache(MatrixRecord::class);
         $business = new \DomainException('outer business failure');
         $innerFailure = null;
 
@@ -395,7 +393,6 @@ final class TransactionStateConsistencyTest extends TestCase
         $record = new MatrixRecord();
         $record->body = 'committed';
         $record->save();
-        $gateway->clearCache(MatrixRecord::class);
 
         try {
             $gateway->transaction(static function () use ($connection, $record): void {

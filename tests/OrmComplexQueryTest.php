@@ -260,20 +260,23 @@ final class OrmComplexQueryTest extends TestCase
         self::assertSame(5, ComplexTag::query()->count());
     }
 
-    public function testConditionalUpdateDeleteAndCacheInvalidation(): void
+    public function testConditionalUpdateAndDeleteAffectQueriedValuesAndLiveEntities(): void
     {
-        $cached = ComplexOrder::find(['id' => 1]);
-        self::assertSame('A', $cached->sku);
+        $before = ComplexOrder::find(['id' => 1]);
+        self::assertSame('A', $before?->sku);
         self::assertSame(1, ComplexOrder::query()->where('id', 1)->update(['sku' => 'A2']));
-        self::assertSame('A2', ComplexOrder::find(['id' => 1])->sku);
-        self::assertNotSame($cached, ComplexOrder::find(['id' => 1]));
+        $updated = ComplexOrder::find(['id' => 1]);
+        self::assertSame('A2', $updated?->sku);
+        self::assertNotSame($before, $updated);
 
-        $cached = ComplexOrder::find(['id' => 2]);
+        $deleted = ComplexOrder::find(['id' => 2]);
         $survivor = ComplexOrder::find(['id' => 3]);
+        self::assertNotNull($deleted);
+        self::assertNotNull($survivor);
         self::assertSame(1, ComplexOrder::query()->where('id', 2)->delete());
         self::assertNull(ComplexOrder::find(['id' => 2]));
-        self::assertTrue($cached->isNew(), '实际删除的缓存实体必须失效，不能再次按已持久化对象保存');
-        self::assertFalse($survivor->isNew(), '未删除的缓存实体不能被误标为未入库');
+        self::assertTrue($deleted->isNew(), '实际删除的实体必须标记为未入库');
+        self::assertFalse($survivor->isNew(), '其他实体仍为已入库');
         $survivor->qty = 9;
         $survivor->save();
         self::assertSame(9, (int) ComplexOrder::query()->where('id', 3)->value('qty'));

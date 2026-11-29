@@ -345,8 +345,8 @@ final class EntityFromArrayTest extends TestCase
         self::assertSame([], $events);
         self::assertSame([], $record->hooks);
 
-        Session::scope($gateway, function () use ($record, &$events, $pdo, $gateway): void {
-            self::assertNull($gateway->knownIdentity($record));
+        Session::scope($gateway, function () use ($record, &$events, $pdo): void {
+            self::assertTrue($record->isNew());
             $record->save();
 
             self::assertGreaterThan(0, $record->id);
@@ -369,7 +369,6 @@ final class EntityFromArrayTest extends TestCase
             self::assertSame(1299, $stored['amount']);
             self::assertSame(1_764_000_000_123, $stored['created_millis']);
 
-            $gateway->clearCache(FromArrayRecord::class);
             $found = FromArrayRecord::find(['id' => $record->id]);
             self::assertNotNull($found);
             self::assertNotSame($record, $found);

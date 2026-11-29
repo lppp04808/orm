@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Pixiaoka\Orm\Gateway;
 
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Cast\Caster;
 use Pixiaoka\Orm\Context;
 use Pixiaoka\Orm\Entity;
@@ -22,22 +21,15 @@ use Pixiaoka\Orm\Session;
  *
  * @phpstan-type BaseEntityState array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}
  * @phpstan-type EntityState array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>, relations?: array<string, mixed>, loadedRelations?: array<string, true>}
- * @phpstan-type CacheSnapshot array{items: array<string, Entity>, identities: array<string, array<string, int|float|string|bool|null>>, entities: list<Entity>}
- * @phpstan-type IdentityMetadata array{identities: array<string, BaseEntityState>, new: array<string, list<BaseEntityState|null>>}
+ * @phpstan-type IdentityMetadata array{identities: array<string, BaseEntityState>, new: array<string, list<BaseEntityState|null>>, savepoint: array<string, BaseEntityState>}
  */
 final class TransactionManager
 {
-    /** 回滚恢复期间禁止缓存回填和钩子状态重新污染事务基线。 */
-    private bool $restoringTransaction = false;
-
     /** @var \WeakMap<Context, int> 每个 Session 上下文的逻辑事务深度；物理保存点由连接维护。 */
     private \WeakMap $transactionDepthByContext;
 
     /** @var \WeakMap<Context, list<\WeakMap<Entity, EntityState>>> 每层保存进入前的实体状态，内层回滚只恢复当前帧。 */
     private \WeakMap $transactionFramesByContext;
-
-    /** @var \WeakMap<Context, list<CacheSnapshot>> 每个 SAVEPOINT 对应一份缓存快照。 */
-    private \WeakMap $transactionCacheFramesByContext;
 
     /** @var \WeakMap<Context, list<IdentityMetadata>> 插入身份历史也按保存点恢复。 */
     private \WeakMap $transactionMetadataFramesByContext;
@@ -48,7 +40,7 @@ final class TransactionManager
     /** @var \WeakMap<Context, bool> 对象身份避免 Fiber 销毁后的数字 ID 重用。 */
     private \WeakMap $inTransactionByContext;
 
-    /** @var \WeakMap<Context, \WeakMap<Entity, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}>> */
+    /** @var \WeakMap<Context, \WeakMap<Entity, EntityState>> */
     private \WeakMap $txnStatesByContext;
 
     /** @var \WeakMap<Context, array<string, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}>> 同主键共享最外层基线，禁止中途状态覆盖。 */
@@ -59,9 +51,6 @@ final class TransactionManager
 
     /** @var \WeakMap<Entity, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}>|null 插入前身份不完整时的对象快照。 */
     private ?\WeakMap $pendingInsertStates = null;
-
-    /** @var \WeakMap<Context, array{items: array<string, Entity>, identities: array<string, array<string, int|float|string|bool|null>>, entities: list<Entity>}> */
-    private \WeakMap $txnCacheSnapshots;
 
     /** @var \WeakMap<Context, bool>|null discard 返回后读取的回滚确认，下一次事务前清理。 */
     private ?\WeakMap $confirmedRollbacks = null;
@@ -77,7 +66,7 @@ final class TransactionManager
 
     public function __construct(
         private readonly Connection $connection,
-        private readonly RowCache $cache,
+        private readonly EntityIdentityTracker $identities,
         private readonly MetadataReader $metadata,
         private readonly Caster $caster,
         private readonly SqlExecutor $executor,
@@ -86,7 +75,6 @@ final class TransactionManager
     ) {
         $this->transactionDepthByContext = new \WeakMap();
         $this->transactionFramesByContext = new \WeakMap();
-        $this->transactionCacheFramesByContext = new \WeakMap();
         $this->transactionMetadataFramesByContext = new \WeakMap();
         $this->outerTransactionStates = new \WeakMap();
         $this->inTransactionByContext = new \WeakMap();
@@ -94,7 +82,6 @@ final class TransactionManager
         $this->txnIdentityStates = new \WeakMap();
         $this->txnNewIdentities = new \WeakMap();
         $this->pendingInsertStates ??= new \WeakMap();
-        $this->txnCacheSnapshots = new \WeakMap();
         $this->txnStartedAt = new \WeakMap();
     }
 
@@ -129,13 +116,11 @@ final class TransactionManager
             if ($this->connection instanceof ManagedConnection) {
                 $this->outerTransactionStates = new \WeakMap();
             }
-            $this->txnCacheSnapshots[$ctx] = $this->captureTransactionCache();
             $this->txnStatesByContext[$ctx] = $this->newTransactionStates();
             $this->txnIdentityStates[$ctx] = [];
             $this->txnNewIdentities[$ctx] = [];
             $this->txnStartedAt[$ctx] = $this->clock->now();
             $this->transactionFramesByContext[$ctx] = [];
-            $this->transactionCacheFramesByContext[$ctx] = [];
             $this->transactionMetadataFramesByContext[$ctx] = [];
         }
 
@@ -177,7 +162,6 @@ final class TransactionManager
 
             try {
                 $result = $func();
-                $this->rememberCachedEntities();
                 if (Session::currentContext() !== $ctx) {
                     throw new \LogicException('A transaction callback must not switch Fiber/coroutine context before committing');
                 }
@@ -287,10 +271,6 @@ final class TransactionManager
             if ($begun && !$committed && !$rolledBack && !$discardConfirmed) {
                 $this->invalidateConnection();
             }
-            if (!$begun && $failure !== null) {
-                $this->invalidateConnection();
-                $this->cache->forgetKnown();
-            }
             if ($begun && !$committed && $rollbackAttempted && !$discardAttempted) {
                 $this->observeTransaction('rollback', $ctx, $startedAt, $rolledBack ? null : $rollbackFailure);
             }
@@ -364,11 +344,11 @@ final class TransactionManager
     }
 
     /** @param array<string, int|float|string|bool|null> $identityParts */
-    public function recordDeletedIdentity(Entity $entity, array $identityParts): void
+    public function recordDeletedIdentity(string $class, array $identityParts): void
     {
         $context = Session::context();
         if ($this->inTransactionByContext[$context] ?? false) {
-            $key = RowCache::key($entity::class, $identityParts);
+            $key = EntityIdentityTracker::key($class, $identityParts);
             $history = $this->txnNewIdentities[$context] ?? [];
             if (isset($history[$key])) {
                 $baseline = array_pop($history[$key]);
@@ -390,7 +370,7 @@ final class TransactionManager
     {
         $context = Session::context();
         if ($this->inTransactionByContext[$context] ?? false) {
-            $key = RowCache::key($entity::class, $identityParts);
+            $key = EntityIdentityTracker::key($entity::class, $identityParts);
             $baseline = $this->txnIdentityStates[$context][$key] ?? null;
             $states = $this->txnStatesByContext[$context] ?? $this->newTransactionStates();
             $states[$entity] = $baseline ?? ($this->pendingInsertStates[$entity] ?? $entity->captureState($meta));
@@ -410,8 +390,7 @@ final class TransactionManager
     private function invalidateConnection(): void
     {
         $this->executor->invalidateConnection();
-        $this->cache->flush();
-        $this->cache->forgetKnown();
+        $this->identities->forgetKnown();
     }
 
     private function clearTransaction(Context $context): void
@@ -427,13 +406,11 @@ final class TransactionManager
         unset(
             $this->transactionDepthByContext[$context],
             $this->transactionFramesByContext[$context],
-            $this->transactionCacheFramesByContext[$context],
             $this->transactionMetadataFramesByContext[$context],
             $this->inTransactionByContext[$context],
             $this->txnStatesByContext[$context],
             $this->txnIdentityStates[$context],
             $this->txnNewIdentities[$context],
-            $this->txnCacheSnapshots[$context],
             $this->txnStartedAt[$context],
         );
     }
@@ -457,24 +434,20 @@ final class TransactionManager
     /** 先快照当前状态，再写本层基线；嵌套事务不得覆盖最外层的回滚目标。 */
     private function pushTransactionFrame(Context $context, int $depth): void
     {
+        // 已交付的存活对象可能在回调中被直接修改，进入事务时登记其基线。
         if ($depth === 0) {
-            // 最外层沿用既有事务状态采集，兼容不实现新能力接口的旧装饰器。
-            $this->rememberCachedEntities();
+            foreach ($this->identities->known() as $entity) {
+                if (!$entity->isNew()) {
+                    $this->rememberEntity($entity, $context, atTransactionStart: true);
+                }
+            }
 
             return;
         }
-
-        $this->rememberCachedEntities();
-        $snapshot = $this->captureTransactionCache();
-        foreach ($snapshot['entities'] as $entity) {
-            $this->rememberEntity($entity);
-        }
+        $this->rememberKnownEntities($context);
 
         /** @var \WeakMap<Entity, EntityState> $frame */
         $frame = new \WeakMap();
-        /**
-         * @var object $entity
-         */
         foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
             $frame[$entity] = $entity->captureState($this->metadata->read($entity::class));
             $this->outerTransactionStates[$entity] ??= $state;
@@ -482,37 +455,22 @@ final class TransactionManager
         $frames = $this->transactionFramesByContext[$context] ?? [];
         $frames[] = $frame;
         $this->transactionFramesByContext[$context] = $frames;
-        $cacheFrames = $this->transactionCacheFramesByContext[$context] ?? [];
-        $cacheFrames[] = $snapshot;
-        $this->transactionCacheFramesByContext[$context] = $cacheFrames;
         $metadataFrames = $this->transactionMetadataFramesByContext[$context] ?? [];
         $metadataFrames[] = [
             'identities' => $this->txnIdentityStates[$context] ?? [],
             'new' => $this->txnNewIdentities[$context] ?? [],
+            'savepoint' => [],
         ];
         $this->transactionMetadataFramesByContext[$context] = $metadataFrames;
     }
 
     private function restoreTransactionFrame(Context $context): void
     {
-        // SAVEPOINT 回滚只恢复本层之前已登记的实体，最终整链回滚
-        // 仍需覆盖内层首次接触、但在外层提交后才登记的新实例。
-        $this->rememberCachedEntities();
+        // 只使用当前保存点的对象快照，最外层基线独立保留。
         $frames = $this->transactionFramesByContext[$context] ?? [];
         $frame = end($frames);
         if ($frame instanceof \WeakMap) {
-            // 内层首次接触/插入的实体没有进入帧快照，使用其本层首次登记时保留的外层基线。
-            foreach ($this->txnStatesByContext[$context] ?? $this->newTransactionStates() as $entity => $state) {
-                if (!isset($frame[$entity]) && isset($this->outerTransactionStates[$entity])) {
-                    $entity->restoreState($this->outerTransactionStates[$entity], $this->metadata->read($entity::class));
-                }
-            }
-            $this->restoreFrame($context, $frame);
-        }
-        $cacheFrames = $this->transactionCacheFramesByContext[$context] ?? [];
-        $snapshot = end($cacheFrames);
-        if (is_array($snapshot)) {
-            $this->restoreTransactionCache($context, $snapshot);
+            $this->restoreFrame($frame);
         }
         $metadataFrames = $this->transactionMetadataFramesByContext[$context] ?? [];
         $metadata = end($metadataFrames);
@@ -523,65 +481,33 @@ final class TransactionManager
     }
 
     /** @param \WeakMap<Entity, EntityState> $frame */
-    private function restoreFrame(Context $context, \WeakMap $frame): void
+    private function restoreFrame(\WeakMap $frame): void
     {
-        $restored = $this->newTransactionStates();
         foreach ($frame as $entity => $state) {
-            $entity->restoreState($state, $this->metadata->read($entity::class));
-            $restored[$entity] = $state;
+            $this->restoreEntity($entity, $state);
         }
-        $this->txnStatesByContext[$context] = $restored;
     }
 
-    /** @param CacheSnapshot $snapshot */
-    private function restoreTransactionCache(Context $context, array $snapshot): void
+    /** @param EntityState $state */
+    private function restoreEntity(Entity $entity, array $state): void
     {
-        $this->cache->restoreSnapshot($snapshot);
-        $frame = $this->txnStatesByContext[$context] ?? $this->newTransactionStates();
-        $cachedKeys = array_fill_keys(array_keys($snapshot['items']), true);
-        foreach ($frame as $entity => $state) {
-            if ($state['new']) {
-                continue;
-            }
-            $meta = $this->metadata->read($entity::class);
-            $parts = $this->identityParts($entity, $meta);
-            $key = $this->cache->setKey($entity, $parts);
-            if (!isset($cachedKeys[$key])) {
-                $this->cache->set($entity, $parts);
-                $cachedKeys[$key] = true;
-            }
+        $meta = $this->metadata->read($entity::class);
+        $entity->restoreState($state, $meta);
+        if (!$state['new']) {
+            $this->identities->track($entity, $this->identityParts($entity, $meta));
         }
     }
 
     private function restoreOuterTransaction(Context $context): void
     {
         if ($this->connection instanceof ManagedConnection) {
-            foreach ($this->cache->known() as $entity) {
-                $this->rememberEntity($entity, $context);
-            }
-            foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
-                $this->outerTransactionStates[$entity] ??= $state;
-            }
-            $this->restoreFrame($context, $this->outerTransactionStates);
+            $this->restoreFrame($this->outerTransactionStates);
             $this->txnNewIdentities[$context] = [];
-        } else {
-            $this->restoreTransaction($context);
-        }
-        // 恢复后的缓存回填不得重新记录“事务中的新状态”并覆盖外层基线。
-        $this->restoreCacheOnly($context);
-    }
 
-    private function restoreCacheOnly(Context $context): void
-    {
-        $previous = $this->restoringTransaction;
-        $this->restoringTransaction = true;
-        try {
-            $snapshot = $this->txnCacheSnapshots[$context] ?? null;
-            if ($snapshot !== null) {
-                $this->restoreTransactionCache($context, $snapshot);
-            }
-        } finally {
-            $this->restoringTransaction = $previous;
+            return;
+        }
+        foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
+            $this->restoreEntity($entity, $state);
         }
     }
 
@@ -592,87 +518,45 @@ final class TransactionManager
         }
         $this->transactionDepthByContext[$context] = $this->transactionDepth($context) - 1;
         $frames = $this->transactionFramesByContext[$context] ?? [];
-        $cacheFrames = $this->transactionCacheFramesByContext[$context] ?? [];
         $metadataFrames = $this->transactionMetadataFramesByContext[$context] ?? [];
         array_pop($frames);
-        array_pop($cacheFrames);
         array_pop($metadataFrames);
         $this->transactionFramesByContext[$context] = $frames;
-        $this->transactionCacheFramesByContext[$context] = $cacheFrames;
         $this->transactionMetadataFramesByContext[$context] = $metadataFrames;
         // 身份历史已在 restoreTransactionFrame() 中恢复；内层提交仍保留给外层回滚。
     }
 
-    private function restoreTransaction(Context $context): void
+    private function rememberKnownEntities(Context $context): void
     {
-        foreach ($this->cache->known() as $entity) {
-            $this->rememberEntity($entity, $context);
-        }
-        foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
-            /**
-             * @var $entity Entity
-             */
-            $entity->restoreState($state, $this->metadata->read($entity::class));
-        }
-        $snapshot = $this->txnCacheSnapshots[$context] ?? null;
-        if ($snapshot !== null) {
-            $this->cache->restoreSnapshot($snapshot);
-        }
-        $cachedKeys = $snapshot === null ? [] : array_fill_keys(array_keys($snapshot['items']), true);
-        foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
-            if ($state['new']) {
-                continue;
-            }
-            $meta = $this->metadata->read($entity::class);
-            $parts = $this->identityParts($entity, $meta);
-            $key = $this->cache->setKey($entity, $parts);
-            if (!isset($cachedKeys[$key])) {
-                $this->cache->set($entity, $parts);
-                $cachedKeys[$key] = true;
+        foreach ($this->identities->known() as $entity) {
+            if (!$entity->isNew()) {
+                $this->rememberEntity($entity, $context);
             }
         }
     }
 
-    private function rememberCachedEntities(): void
-    {
-        foreach ($this->cache->snapshot() as $entity) {
-            $this->rememberEntity($entity);
-        }
-    }
-
-    /** @return array{items: array<string, Entity>, identities: array<string, array<string, int|float|string|bool|null>>, entities: list<Entity>} */
-    private function captureTransactionCache(): array
-    {
-        /** @var array{items: array<string, Entity>, identities: array<string, array<string, int|float|string|bool|null>>, entities: list<Entity>} $snapshot */
-        $snapshot = $this->cache->transactionSnapshot();
-        $snapshot['entities'] = array_values(array_merge($snapshot['items'], $this->cache->known()));
-
-        return $snapshot;
-    }
-
-    /** @return \WeakMap<Entity, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}> */
+    /** @return \WeakMap<Entity, EntityState> */
     private function newTransactionStates(): \WeakMap
     {
-        /** @var \WeakMap<Entity, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}> $states */
+        /** @var \WeakMap<Entity, EntityState> $states */
         $states = new \WeakMap();
 
         return $states;
     }
 
-    public function rememberEntity(Entity $entity, ?Context $transactionContext = null): void
+    public function rememberEntity(Entity $entity, ?Context $transactionContext = null, bool $atTransactionStart = false): void
     {
-        if ($this->restoringTransaction) {
-            return;
-        }
         $context = $transactionContext ?? Session::context();
         if (!($this->inTransactionByContext[$context] ?? false)) {
             return;
         }
-        /** @var \WeakMap<Entity, array{new: bool, original: array<string, mixed>, originalPrimary?: array<string, mixed>, values: array<string, mixed>}> $states */
+        $meta = $this->metadata->read($entity::class);
+        $this->rememberInSavepoints($entity, $meta, $context);
+        /** @var \WeakMap<Entity, EntityState> $states */
         $states = $this->txnStatesByContext[$context] ?? $this->newTransactionStates();
         if ($this->connection instanceof ManagedConnection && !isset($states[$entity])
             && !isset($this->outerTransactionStates[$entity])) {
-            $this->outerTransactionStates[$entity] = $this->captureOuterState($entity, $context);
+            $this->outerTransactionStates[$entity] = $this->captureOuterState($entity, $context, $atTransactionStart);
         }
         if (isset($states[$entity])) {
             if ($entity->isNew()) {
@@ -682,15 +566,16 @@ final class TransactionManager
 
             return;
         }
-        $meta = $this->metadata->read($entity::class);
         $pending = $this->txnNewIdentities[$context] ?? [];
         $identities = $this->txnIdentityStates[$context] ?? [];
         $key = $this->completeIdentityKey($entity, $meta);
         if ($entity->isNew() || $key === null || !isset($pending[$key])) {
             if (!$entity->isNew()) {
-                $states[$entity] = $this->captureOuterState($entity, $context);
-                $identities[$key] ??= $states[$entity];
-                $this->txnIdentityStates[$context] = $identities;
+                $states[$entity] = $this->captureOuterState($entity, $context, $atTransactionStart);
+                if ($key !== null && !isset($identities[$key])) {
+                    $identities[$key] = $this->withoutRelations($states[$entity]);
+                    $this->txnIdentityStates[$context] = $identities;
+                }
             } else {
                 $states[$entity] = $entity->captureState($meta);
                 $this->pendingInsertStates ??= new \WeakMap();
@@ -704,10 +589,66 @@ final class TransactionManager
         $this->txnStatesByContext[$context] = $states;
     }
 
+    private function rememberInSavepoints(Entity $entity, ModelMeta $meta, Context $context): void
+    {
+        $frames = $this->transactionFramesByContext[$context] ?? [];
+        if ($frames === []) {
+            return;
+        }
+        $metadata = $this->transactionMetadataFramesByContext[$context] ?? [];
+        $state = $this->persistedState($entity->captureState($meta));
+        $key = $state['new'] ? null : $this->completeIdentityKey($entity, $meta);
+        $history = $key === null ? [] : ($this->txnNewIdentities[$context][$key] ?? []);
+        foreach ($frames as $index => $frame) {
+            $baseline = $state;
+            if ($key !== null) {
+                if (isset($metadata[$index]['savepoint'][$key])) {
+                    $baseline = $metadata[$index]['savepoint'][$key];
+                } elseif ($history !== ($metadata[$index]['new'][$key] ?? [])) {
+                    $baseline = ['new' => true, 'original' => [], 'values' => $state['values']];
+                } else {
+                    $frameMetadata = $metadata[$index];
+                    $frameMetadata['savepoint'][$key] = $this->withoutRelations($state);
+                    $metadata[$index] = $frameMetadata;
+                }
+            }
+            $frame[$entity] ??= $baseline;
+        }
+        $this->transactionMetadataFramesByContext[$context] = $metadata;
+    }
+
+    /**
+     * @param EntityState $state
+     * @return EntityState
+     */
+    private function persistedState(array $state): array
+    {
+        foreach ($state['original'] + ($state['originalPrimary'] ?? []) as $property => $value) {
+            $state['values'][$property] = $value;
+        }
+
+        return $state;
+    }
+
+    /**
+     * @param EntityState $state
+     * @return BaseEntityState
+     */
+    private function withoutRelations(array $state): array
+    {
+        unset($state['relations'], $state['loadedRelations']);
+
+        return $state;
+    }
+
     /** @return EntityState */
-    private function captureOuterState(Entity $entity, Context $context): array
+    private function captureOuterState(Entity $entity, Context $context, bool $atTransactionStart): array
     {
         $state = $entity->captureState($this->metadata->read($entity::class));
+        if ($atTransactionStart) {
+            // 每个已交付实例独立保留事务开始时的关系和持久化字段。
+            return $this->persistedState($state);
+        }
         $states = $this->txnStatesByContext[$context] ?? $this->newTransactionStates();
         if (isset($states[$entity])) {
             return $states[$entity];
@@ -715,8 +656,7 @@ final class TransactionManager
         if ($state['new']) {
             return $state;
         }
-        $meta = $this->metadata->read($entity::class);
-        $identity = $this->completeIdentityKey($entity, $meta);
+        $identity = $this->completeIdentityKey($entity, $this->metadata->read($entity::class));
         $identityState = $identity === null ? null : ($this->txnIdentityStates[$context][$identity] ?? null);
         $history = $identity === null ? null : ($this->txnNewIdentities[$context][$identity] ?? null);
         // 插入后再次读取会得到另一个 PHP 实例；原实体仍优先使用插入前完整快照，
@@ -735,16 +675,8 @@ final class TransactionManager
         if (isset($this->pendingInsertStates[$entity])) {
             return $this->pendingInsertStates[$entity];
         }
-        // 首次 rememberEntity() 常发生在业务属性已赋值、SQL 尚未执行时。
-        // 此时原持久化值在 original 中，而不是当前属性中。
-        $original = $entity->takeOriginal() + $entity->takeOriginalPrimary();
-        foreach ($meta->fields as $field) {
-            if (array_key_exists($field->property, $original)) {
-                $state['values'][$field->property] = $original[$field->property];
-            }
-        }
-
-        return $state;
+        // 首次登记可能发生在属性赋值之后，使用原始持久化值作为回滚值。
+        return $this->persistedState($state);
     }
 
     /** @return array<string, int|float|string|bool|null> */
@@ -767,7 +699,7 @@ final class TransactionManager
     private function completeIdentityKey(Entity $entity, ModelMeta $meta): ?string
     {
         try {
-            return RowCache::key($entity::class, $this->identityParts($entity, $meta));
+            return EntityIdentityTracker::key($entity::class, $this->identityParts($entity, $meta));
         } catch (IdentityException) {
             return null;
         }

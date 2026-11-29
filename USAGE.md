@@ -349,9 +349,9 @@ try {
 }
 ```
 
-A version field must also declare `#[Column]`, have non-nullable `int` type, be unique within the model, and not serve as a primary key, generated column, or automatic timestamp. Inserts default to version `1`; an explicit `0` is retained, while negative values and `PHP_INT_MAX` are rejected. Deletes use the same version condition. If the affected-row count is not `1`, an exception is thrown without advancing the in-memory version, snapshot, or cache. With no business changes, no UPDATE is issued merely to increment the version. Directly modifying the version property cannot bypass the check.
+A version field must also declare `#[Column]`, have non-nullable `int` type, be unique within the model, and not serve as a primary key, generated column, or automatic timestamp. Inserts default to version `1`; an explicit `0` is retained, while negative values and `PHP_INT_MAX` are rejected. Deletes use the same version condition. If the affected-row count is not `1`, an exception is thrown without advancing the in-memory version or snapshot. With no business changes, no UPDATE is issued merely to increment the version. Directly modifying the version property cannot bypass the check.
 
-Models with `#[Version]` do not support Builder conditional UPDATE/DELETE or UPSERT, including conflict-ignore, because these operations have no per-entity old-version snapshot. `executeRaw()` neither adds version conditions nor handles conflicts; the caller controls SQL, affected rows, and subsequent `refresh()` / `flushCache()`. The generator adds `#[Version]` only to a non-nullable, non-primary-key `int` column named exactly `version`; declare other version columns explicitly.
+Models with `#[Version]` do not support Builder conditional UPDATE/DELETE or UPSERT, including conflict-ignore, because these operations have no per-entity old-version snapshot. With `executeRaw()`, the caller supplies version conditions, checks affected rows for conflicts, and can reread or refresh the result. The generator adds `#[Version]` only to a non-nullable, non-primary-key `int` column named exactly `version`; declare other version columns explicitly.
 
 ### Soft deletion: #[SoftDelete]
 
@@ -458,12 +458,12 @@ Explicit relation queries preserve user ordering and append an ascending target-
 ### Object, transaction, and connection boundaries
 
 - Relations are excluded from `toArray()`, dirty tracking, and automatic save/delete. `save()` preserves relations; `refresh()` / `delete()` clears them.
-- Ordinary `query()` returns independent copies. Only one relation graph deduplicates by primary key; a nested reverse relation may point to the parent object from that main query.
-- Relations and cache are published only after the whole graph succeeds. Failure restores fields, original values, relations, and cache; a physical transaction rollback also restores them.
-- Refreshing a cached target preserves unsaved fields. An old relation depending on a changed persistent relation key is precisely invalidated; a pending new relation replaces it after success, while unaffected relations remain. Use explicit `refresh()` to discard local changes rather than relying on relation loading.
+- Separate queries hydrate independent instances. Within one relation graph, primary-key deduplication can make a nested reverse relation point to the parent from the main query.
+- Relation changes are installed after the whole graph succeeds. A failed load or a transaction rollback restores the affected entity fields, original values, and relations.
+- When `load()` rereads a supplied entity to build the graph, unsaved fields are preserved. If a persisted relation key changes, older relations that depend on it are invalidated. The successful load installs any replacement relations. Use `refresh()` to discard local changes.
 - Eager loading uses multiple SELECT statements, not an atomic database snapshot. Use a transaction with an appropriate isolation level when consistency requires it.
 - An entity weakly records the Gateway that first read or persisted it. After `discard()`, rebinding the same Gateway permits further saves, refreshes, and relation loads; switching to another Gateway rejects implicit reads/writes, so query explicitly on the new connection. Entity database operations still require an explicitly selected Session. Once the original Gateway is destroyed, database operations and `toArray()` fail explicitly rather than binding a new connection automatically. `loadedRelation()` only reads loaded memory and needs no Session.
-- Weak ownership does not release the whole object graph immediately: the Gateway's `RowCache` strongly holds entities in its LRU, and loaded relations hold related entities. For full isolation on each pool checkout, create a new Gateway. Before return, discard that Gateway, clear its cache, and release external entity/graph references; unsetting one Entity variable is insufficient. After the original Gateway is destroyed, explicitly query old entities again on a new connection.
+- The Gateway tracks live entities weakly. Loaded relations can still keep related entities alive. For full isolation on each pool checkout, create a new Gateway. Before returning the connection, discard the Session and release the Gateway and any external references to entity graphs.
 - `belongsToMany`, automatic cascading writes, and property lazy loading are not included. Relation filtering and counting follow below.
 
 ### Relation filtering and counting
@@ -502,7 +502,7 @@ $rows = Customer::query()
 
 `whereRelation()` is the single-field shortcut for `whereHas()`. Three arguments always mean equality, even if the value looks like `IN`, `=`, or another operator. Four arguments support ordinary structured comparisons, NULL, array IN/NOT IN, and BETWEEN, with values converted by the target model Caster. The immediate parent query may use one base table with an alias, ordinary WHERE/OR, ordering, and pagination. Parent JOIN/GROUP/HAVING/UNION/derived-table/DISTINCT queries are unsupported. `_orm_relation_N` is an internal relation alias; conflicts with a parent alias or a real table involved in a relation are explicitly rejected to avoid silently incorrect counts.
 
-`withCount()` adds a raw output column through a correlated `COUNT(*)` scalar subquery. It does not hydrate entities, modify entity fields, relation state, or cache, or cause N+1 queries. The default alias replaces dots in the path with underscores and appends `_count`. The same path may be counted under different aliases, and an array declares multiple paths and final-level constraints. Output-name conflicts with default model columns, explicit projections, or other count aliases are rejected when building SQL. Read counts with `rows()`, `row()`, or `value('orders_count')`; the PDO raw type is not guaranteed to be PHP int.
+`withCount()` adds a raw output column through a correlated `COUNT(*)` scalar subquery. It returns raw rows without hydrating entities, changing loaded relations, or issuing N+1 queries. The default alias replaces dots in the path with underscores and appends `_count`. The same path may be counted under different aliases, and an array declares multiple paths and final-level constraints. Output-name conflicts with default model columns, explicit projections, or other count aliases are rejected when building SQL. Read counts with `rows()`, `row()`, or `value('orders_count')`; the PDO raw type is not guaranteed to be PHP int.
 
 Relation filters and count constraints allow only structured WHERE/OR and nested relation filters. Property names and real column names are supported, and constraint columns are automatically qualified for the current relation. Raw conditions/expressions, arbitrary ordinary Builder subqueries, explicit table prefixes, projections, withCount, JOIN, GROUP/HAVING, UNION, derived tables, DISTINCT, aliases, ordering, limit/offset, row locks, and with are unsupported. A closure must return `null` or the same Builder passed to it. Do not execute get/first/rows/row/value/count/build/preview/update/delete or other terminal operations in a closure or its OR groups. Invalid constraints are rejected before any SQL.
 
@@ -549,7 +549,7 @@ $user->isNew(); // true
 $user->save();  // Uses the normal INSERT path inside an explicit Session.
 ```
 
-`fromArray()` invokes the ordinary constructor with `new static()`. Constructor-initialized defaults and uninitialized properties are preserved for fields absent from the input. The result has no Gateway binding and an empty original-value snapshot. Construction requires no active Session and performs no database operation, RowCache write, or entity lifecycle hook. Saving later still requires a Session, uses the normal insert rules, and refills a generated key.
+`fromArray()` invokes the ordinary constructor with `new static()`. Constructor-initialized defaults and uninitialized properties are preserved for fields absent from the input. The result has no Gateway binding and an empty original-value snapshot. Construction requires no active Session and performs no database operations or entity lifecycle hooks. Saving later still requires a Session, uses the normal insert rules, and refills a generated key.
 
 Only properties annotated with `#[Column]` are accepted, through either their PHP property names or real column names. Ordinary properties, relation methods, and internal `orm*` state are unknown keys. Non-string keys and providing the same field through both aliases always throw `InvalidArgumentException`, even if the values are equal or `ignoreUnknown` is enabled. Unknown keys throw by default; `ignoreUnknown: true` skips them without relaxing any other validation.
 
@@ -577,6 +577,8 @@ $u->delete(); // IdentityException: "User is not persisted and cannot be deleted
 ```
 
 ### find() — lookup by primary key
+
+Each lookup with a valid primary key runs a SELECT and returns a new entity or `null`. See [Entity reads and tracking](#11-entity-reads-and-tracking).
 
 ```php
 // Surrogate key
@@ -645,7 +647,7 @@ $query = User::query()
     ->orderBy('id')
     ->limit(20);
 
-// Every preview terminal returns a string. No database I/O, cache access, or entity hooks occur.
+// Every preview terminal returns a SQL string without database I/O or entity hooks.
 echo $query->preview()->get();
 echo $query->preview()->first();   // LIMIT 1 is applied only to a preview clone
 echo $query->preview()->count();
@@ -667,7 +669,7 @@ echo Article::query()->where('id', 7)->preview()->restore();
 echo Article::query()->onlyTrashed()->where('id', 7)->preview()->forceDelete();
 ```
 
-`preview()` owns a `clone $this`, so `first()` and `restore()` cannot change the original Builder's `limit`, `softDeleteMode`, or cache scope. With `with()`, `get()` and `first()` return only the main SELECT and do not invent eager-loading subqueries. The other read previews retain their real terminal checks. Conditional-write previews remain forbidden for `#[Version]` models; models without soft deletion reject `restore()` / `forceDelete()` previews; relation-constraint closures reject preview terminals as well.
+`preview()` owns a `clone $this`, so `first()` and `restore()` cannot change the original Builder's `limit` or `softDeleteMode`. With `with()`, `get()` and `first()` return only the main SELECT and do not invent eager-loading subqueries. The other read previews retain their real terminal checks. Conditional-write previews remain forbidden for `#[Version]` models; models without soft deletion reject `restore()` / `forceDelete()` previews; relation-constraint closures reject preview terminals as well.
 
 Interpolation uses a lexical state machine. It replaces only actual named placeholders and skips paired quotes, comments, PostgreSQL dollar-quoted strings, and `::type` casts. Booleans follow the current driver, while non-finite floats and missing parameters are rejected. NUL, newlines, tabs, and other control characters are rendered as readable `\0`, `\n`, and `\t` escapes; MySQL string literals also escape backslashes.
 
@@ -717,7 +719,7 @@ $users = User::query()
 - `row()`: one array or `null`;
 - `value()`: the scalar from the first or a named field.
 
-The ORM does not hydrate incomplete rows into entities or put partial entities into the row cache. Raw arrays are not automatically converted to `Decimal`, `DateTimeImmutable`, or other PHP objects.
+Use raw arrays for incomplete projections. Raw arrays retain database values without conversion to `Decimal`, `DateTimeImmutable`, or other PHP objects.
 
 ### 6.2 Projections, JOIN, and table aliases
 
@@ -825,7 +827,7 @@ Raw SQL is **trusted developer SQL**, not an interface for concatenating user in
 - `Order::raw($sql, $params)` creates a reusable Expression; parameters cannot be supplied again;
 - `queryRaw/queryOneRaw` return arrays; `executeRaw` returns affected rows and never hydrates automatically.
 
-After raw model writes, explicitly call `Order::flushCache()`. Raw SQL bypasses model identity and lifecycle hooks.
+Raw SQL bypasses entity tracking and lifecycle hooks. To observe a raw write, query again or call `refresh()` on an existing entity whose row still exists.
 
 ## 7. Conditional UPDATE / DELETE, UPSERT, and Row Locks
 
@@ -836,9 +838,9 @@ $affected = Order::query()->where('user_id', 7)->update(['qty' => 10]);
 $affected = Order::query()->whereIn('id', [1, 2])->delete();
 ```
 
-A WHERE clause is required. An empty IN remains a false condition and never becomes a full-table write. Empty SET, primary-key modification, JOIN/GROUP/HAVING/UNION, projections, ordering, pagination, and locks are rejected. The model cache is cleared after success; affecting zero rows is not an exception.
+A WHERE clause is required. An empty IN remains a false condition and never becomes a full-table write. Empty SET, primary-key modification, JOIN/GROUP/HAVING/UNION, projections, ordering, pagination, and locks are rejected. Affecting zero rows is allowed.
 
-PostgreSQL/SQLite use `DELETE ... RETURNING` to read actually deleted keys. MySQL first performs a constrained pre-query for identities of entities already delivered by the current Session, then executes DELETE. Both normalize keys with the model Caster and mark only actually deleted objects as unpersisted. Weak-reference identity tracking precisely invalidates objects even after eviction from the LRU or batch writes, without affecting other entities from the same table. Conditional UPDATE/UPSERT does not update old entity objects already held by the caller; `refresh()` or query again when needed. Batch writes do not invoke lifecycle hooks.
+PostgreSQL/SQLite use `DELETE ... RETURNING` to read the keys of deleted rows. MySQL first looks up matching keys among live entities tracked by the current Gateway, then executes DELETE. Both normalize keys with the model Caster and mark matching live instances of the exact model class as unpersisted. After a conditional UPDATE or UPSERT, query again or call `refresh()` to obtain current values. Batch writes do not invoke lifecycle hooks.
 
 The MySQL pre-query does not guarantee consistency against external concurrent writes across Sessions/processes, and `isNew()` is not a distributed lock. Use transactions, database constraints, and row locks for strict concurrency.
 
@@ -854,7 +856,7 @@ $affected = Order::query()->where('id', 1)->increment('qty', 3, [
 
 `increment()` and `decrement()` execute one parameterized SQL UPDATE and return affected rows. `$column` accepts a model property or real column name and must resolve to a non-primary-key `int` or `float` field. `$amount` must be a finite number greater than zero; int fields accept only int steps, preventing silent truncation. `$extra` uses the same field resolution, primary-key protection, and Caster conversion as `update()` and cannot include the target column through either its property or real column name.
 
-These methods have the same WHERE and writable-query restrictions as conditional `update()`, retain the default soft-delete scope, and support `withTrashed()`. Models using `#[Version]` are rejected because a bulk delta cannot preserve per-entity version semantics. After execution, the model row cache is invalidated; reread or call `refresh()` when an updated entity is needed. Previously held entity instances are not changed in place, and lifecycle hooks are not invoked.
+These methods have the same WHERE and writable-query restrictions as conditional `update()`, retain the default soft-delete scope, and support `withTrashed()`. Models using `#[Version]` are rejected because a bulk delta cannot preserve per-entity version semantics. Previously held entities retain their field values. Query again or call `refresh()` to read the updated values. These operations bypass lifecycle hooks.
 
 ### 7.3 Cross-dialect UPSERT
 
@@ -907,9 +909,9 @@ User::insertAll([$a, $b]);
 
 Arrays and entities may be mixed. SQL preserves input row order, with at most 500 rows per chunk and a maximum of 65535 bound parameters. Before the first INSERT, the whole batch undergoes all predictable checks: unknown fields, duplicate assignments through property/column names or aliases, missing required values, provided generated primary keys, type conversion, entity model/new state/Gateway ownership, automatic time and version defaults, before-hooks, final values after hooks, and version validation. Explicit `null` array values are handled according to field nullability rather than treated as missing. Failed batches do not populate generated keys or publish entities prematurely.
 
-All chunks automatically share one transaction, or a SAVEPOINT when the caller already has a transaction. If a later chunk fails, earlier chunks are rolled back explicitly; entity and cache state is restored only when rollback succeeds. An unknown outcome preserves the original exception and makes the connection unusable, including MySQL implicit DDL commits, which must not be mistaken for rollback success.
+All chunks automatically share one transaction, or a SAVEPOINT when the caller already has a transaction. If a later chunk fails, earlier chunks are rolled back explicitly. Entity state is restored only when rollback succeeds. An unknown outcome preserves the original exception and makes the connection unusable. MySQL DDL implicit commits can leave the outcome unknown.
 
-`beforeSave()` and `beforeInsert()` may populate required fields and run once per entity. For normal batches, generated-key population, `afterSave()` / `afterInsert()`, and cache publication follow successful execution of all INSERT statements. Prevalidation can leave changes made by before-hooks or automatic field population. On a write or after-hook failure, successful database rollback restores tracked entity and cache state. Application fields outside the model and external side effects remain the caller's responsibility.
+`beforeSave()` and `beforeInsert()` may populate required fields and run once per entity. For normal batches, generated-key population and `afterSave()` / `afterInsert()` follow successful execution of all INSERT statements. Prevalidation can leave changes made by before-hooks or automatic field population. On a write or after-hook failure, successful database rollback restores tracked entity state. Application fields outside the model and external side effects remain the caller's responsibility.
 
 For models with writable fields and a generated key, multi-row batches containing entities require `INSERT ... RETURNING`. On MySQL, use individual `save()` calls inside a transaction or provide only array rows if you do not need generated IDs.
 
@@ -944,11 +946,11 @@ User::transaction(function () {
 
 `PdoConnection` implements `ManagedConnection`: depth 1 uses native PDO begin/commit/rollback; depth 2+ executes `SAVEPOINT sp_N`, `RELEASE SAVEPOINT sp_N`, or `ROLLBACK TO SAVEPOINT sp_N` followed by release. Releasing an inner savepoint is not an independent commit; an outer rollback still undoes all work. Do not mix unmanaged `$pdo->beginTransaction()` with this adapter; such mixing is rejected.
 
-Each SAVEPOINT level has independent entity, cache, and identity snapshots. Inner rollback restores objects first read, changed, or inserted at that level, allowing the outer transaction to continue; outermost rollback restores the whole-chain baseline. A decorator implementing only legacy `Connection` need not implement `ManagedConnection`. Its nested `transaction()` reuses the outer callback without independent savepoint rollback. This compatibility path does not describe `PdoConnection` behavior.
+Each SAVEPOINT level keeps independent entity state and identity tracking snapshots. Inner rollback restores objects first read, changed, or inserted at that level, allowing the outer transaction to continue; outermost rollback restores the whole-chain baseline. A decorator implementing only legacy `Connection` need not implement `ManagedConnection`. Its nested `transaction()` reuses the outer callback without independent savepoint rollback. This compatibility path does not describe `PdoConnection` behavior.
 
 `Session::discard()` calls whole-chain `forceRollback()` on a managed connection, not just the current SAVEPOINT. Even when a scope exits early inside a nested transaction, a connection with an unconfirmed result must not be returned to a pool.
 
-Outermost rollback restores persistent fields, uninitialized state, `isNew()`, original snapshots, versions, and cache identity for surviving entities delivered by the current Gateway, including entities first read inside the transaction. Multiple objects with the same key return to their common pre-transaction baseline. Cache restoration prioritizes the pre-transaction canonical object rather than a later query copy. After rollback, old objects can be saved and newly inserted objects can be reinserted.
+Outermost rollback restores persisted fields, uninitialized state, `isNew()`, original snapshots, versions, and loaded relations for surviving entities tracked by the current Gateway, including entities first read inside the transaction. Multiple objects with the same key remain separate instances after rollback. After rollback, existing entities can be saved and rolled-back inserts can be retried.
 
 Duplicate query copies of a newly inserted row also become unpersisted after rollback, so an already-read generated key cannot bypass insertion protection. When an old row is deleted and reinserted: if the database reuses its old key, both the reinserted object and query copies return to the old-row baseline; if a new key is allocated, they become unpersisted as transaction-new rows. Non-`#[Column]` business properties and external hook side effects are not restored.
 
@@ -999,21 +1001,20 @@ Available hooks (all `public function`):
 | `beforeDelete()` | Before delete |
 | `afterDelete()` | After delete |
 
-## 11. Row Cache
+## 11. Entity Reads and Tracking
 
-**Managed automatically in process.** Repeated `find()` calls for the same exact model class + primary key return the same object instance. Different models never share cache identity even if their key values match.
+Each `find()` executes a primary-key SELECT and hydrates a new instance when the row exists. Separate `Builder::get()` or relation queries also hydrate independently. Reads see the database state visible to the current connection and transaction. Call `refresh()` to update an already-held object in place and discard its local field edits.
 
 ```php
 $a = Asset::find(['user_id' => 1, 'key' => 'x']);
 $b = Asset::find(['user_id' => 1, 'key' => 'x']);
-// $a === $b (the same instance)
+// If the row exists, $a !== $b.
 ```
 
-- Query results also populate the cache (entities returned by `Builder::get()`)
-- A PHP ordered associative array provides a true O(1) LRU; read hits refresh recency, and default capacity is 1024 rows
-- Conditional writes and deletes invalidate by exact model class, avoiding accidental changes to other models' live entities
-- `delete()` automatically evicts the row. Each transaction level stores an independent snapshot; rollback restores that level's LRU and canonical object, then fills missing identities
-- Cache is process-local, not cross-process; it is neither a cross-process consistency mechanism nor a distributed lock
+- A single eager-loading graph can share an instance for the same model and primary key.
+- The Gateway weakly tracks live entities for transaction rollback and deletion invalidation. The tracking is scoped to the Gateway and exact model class and never supplies query results.
+- If an application needs to cache hot reads, cache DTOs or snapshots in its repository layer and define when those entries expire or are invalidated.
+- To observe a raw SQL write, query the row again or use `refresh()` on a held entity whose row still exists. PDO can reuse a prepared statement for a new query. See [Statement cache](#statement-cache).
 
 ## 12. Dirty Tracking
 

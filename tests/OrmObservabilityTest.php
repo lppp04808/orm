@@ -386,10 +386,16 @@ final class OrmObservabilityTest extends TestCase
         self::assertGreaterThanOrEqual(2, $attempts);
         self::assertFalse($record->isNew());
         self::assertSame('committed', $record->body);
+        $attemptsBeforeFind = $attempts;
+        $first = VersionRecord::find(['id' => $record->id]);
+        $second = VersionRecord::find(['id' => $record->id]);
+        self::assertSame('committed', $first?->body);
+        self::assertSame('committed', $second?->body);
+        self::assertNotSame($record, $first);
+        self::assertNotSame($first, $second);
+        self::assertSame($attemptsBeforeFind + 2, $attempts);
         self::assertSame($this->gateway, Session::get()->gateway);
         self::assertSame(0, (int) $this->pdo->query("SELECT COUNT(*) FROM version_record WHERE body = 'observer side effect'")->fetchColumn());
-        self::assertNotNull(VersionRecord::find(['id' => $record->id]));
-        self::assertSame($record, VersionRecord::find(['id' => $record->id]));
     }
 
     public function testDiscardRemainsUsableWhenListenerFails(): void

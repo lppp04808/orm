@@ -36,17 +36,7 @@ final class IdentityMutationSafetyTest extends TestCase
         $this->pdo->exec('CREATE TABLE identity_mutation (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, deleted_at TEXT NULL)');
         $this->pdo->exec('CREATE TABLE identity_composite (tenant_id INTEGER NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (tenant_id, code))');
         $this->pdo->exec('CREATE TABLE identity_reference (id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL)');
-        $this->useGateway();
-    }
-
-    private function useGateway(?int $capacity = null): void
-    {
         $this->gateway = new EntityGateway(new PdoConnection($this->pdo));
-        if ($capacity !== null) {
-            $property = new \ReflectionProperty(EntityGateway::class, 'cache');
-            $cacheCapacity = new \ReflectionProperty(\Pixiaoka\Orm\Cache\RowCache::class, 'maxSize');
-            $cacheCapacity->setValue($property->getValue($this->gateway), $capacity);
-        }
         Session::use($this->gateway);
         $this->gateway->subscribe(function (Event $event): void {
             if ($event instanceof SqlEvent && in_array($event->operation, ['INSERT', 'UPDATE', 'DELETE'], true)) {
@@ -71,7 +61,7 @@ final class IdentityMutationSafetyTest extends TestCase
 
         $this->assertRejectedBeforeWrite(static fn () => $first->save());
         self::assertSame(['first', 'second'], $this->bodies());
-        self::assertSame(1, $this->gateway->knownIdentity($first)['id']);
+        self::assertSame(1, $first->takeOriginalPrimary()['id']);
     }
 
     #[DataProvider('destructiveOperations')]
@@ -101,17 +91,12 @@ final class IdentityMutationSafetyTest extends TestCase
         ];
     }
 
-    #[DataProvider('cacheCapacities')]
-    public function testFindSkipsMutatedIdentityAndPreservesDirtyState(int $capacity): void
+    public function testFindReadsEveryTimeAndPreservesMutatedObject(): void
     {
-        $this->useGateway($capacity);
         [$first, $second] = [$this->row('first'), $this->row('second')];
         $first->id = $second->id;
         $first->body = 'local draft';
 
-        if ($capacity > 0) {
-            self::assertSame($second, IdentityMutationRow::find(['id' => 2]));
-        }
         $before = $this->selects;
         $found = IdentityMutationRow::find(['id' => 1]);
         self::assertNotNull($found);
@@ -119,20 +104,14 @@ final class IdentityMutationSafetyTest extends TestCase
         self::assertSame(1, $found->id);
         self::assertSame('first', $found->body);
         self::assertSame($before + 1, $this->selects);
-        if ($capacity > 0) {
-            self::assertSame($found, IdentityMutationRow::find(['id' => 1]));
-            self::assertSame($before + 1, $this->selects);
-        }
+        $again = IdentityMutationRow::find(['id' => 1]);
+        self::assertNotSame($found, $again);
+        self::assertSame('first', $again?->body);
+        self::assertSame($before + 2, $this->selects);
         self::assertSame('local draft', $first->body);
-        self::assertSame(['id' => 1], $this->gateway->knownIdentity($first));
+        self::assertSame(['id' => 1], $first->takeOriginalPrimary());
         self::assertSame(2, $first->id);
         self::assertSame(0, $this->writes);
-    }
-
-    /** @return array<string, array{int}> */
-    public static function cacheCapacities(): array
-    {
-        return ['warm' => [2], 'evicted' => [1], 'disabled' => [0]];
     }
 
     public function testFindSkipsUnsetCompositeKeyComponent(): void
@@ -149,7 +128,7 @@ final class IdentityMutationSafetyTest extends TestCase
         self::assertSame($before + 1, $this->selects);
         self::assertFalse($row->propSet('code'));
         self::assertSame('draft', $row->body);
-        self::assertSame(['tenant_id' => 1, 'code' => 'a'], $this->gateway->knownIdentity($row));
+        self::assertSame(['tenant_id' => 1, 'code' => 'a'], $row->takeOriginalPrimary());
     }
 
     public function testRelationTargetSkipsTamperedCacheEntry(): void
@@ -166,8 +145,9 @@ final class IdentityMutationSafetyTest extends TestCase
         self::assertNotSame($row, $target);
         self::assertSame(1, $target->id);
         self::assertSame('database', $target->body);
-        self::assertSame($target, IdentityMutationRow::find(['id' => 1]));
         self::assertSame($before + 2, $this->selects);
+        self::assertNotSame($target, IdentityMutationRow::find(['id' => 1]));
+        self::assertSame($before + 3, $this->selects);
         self::assertSame(99, $row->id);
         self::assertSame('uncommitted draft', $row->body);
         self::assertSame(0, $this->writes);
@@ -193,14 +173,14 @@ final class IdentityMutationSafetyTest extends TestCase
         $before = $this->selects;
         self::assertSame(1, $row->id);
         self::assertSame('committed', $row->body);
-        self::assertSame($row, IdentityMutationRow::find(['id' => 1]));
-        self::assertSame($before, $this->selects);
+        $found = IdentityMutationRow::find(['id' => 1]);
+        self::assertNotSame($row, $found);
+        self::assertSame('committed', $found?->body);
+        self::assertSame($before + 1, $this->selects);
     }
 
-    #[DataProvider('smallCacheCapacities')]
-    public function testRollbackDoesNotAliasAnEvictedMutatedObject(int $capacity): void
+    public function testRollbackDoesNotAliasDistinctRowsAfterKeyMutation(): void
     {
-        $this->useGateway($capacity);
         [$first, $second] = [$this->row('first'), $this->row('second')];
         $first->id = 2;
         try {
@@ -213,22 +193,14 @@ final class IdentityMutationSafetyTest extends TestCase
             self::assertSame('rollback unchanged write state', $e->getMessage());
         }
 
-        self::assertSame(['id' => 1], $this->gateway->knownIdentity($first));
         self::assertSame(['id' => 1], $first->takeOriginalPrimary());
         self::assertSame('first', $first->body);
-        self::assertSame(['id' => 2], $this->gateway->knownIdentity($second));
+        self::assertSame(['id' => 2], $second->takeOriginalPrimary());
         self::assertSame('second', IdentityMutationRow::find(['id' => 2])?->body);
     }
 
-    /** @return array<string, array{int}> */
-    public static function smallCacheCapacities(): array
+    public function testRollbackToleratesAnUnsetCompositeKey(): void
     {
-        return ['evicted' => [1], 'disabled' => [0]];
-    }
-
-    public function testRollbackToleratesAnEvictedUnsetCompositeKey(): void
-    {
-        $this->useGateway(1);
         $row = $this->compositeRow('database');
         $this->row('newer');
         unset($row->code);
@@ -241,7 +213,7 @@ final class IdentityMutationSafetyTest extends TestCase
             self::assertSame('rollback unset identity', $e->getMessage());
         }
 
-        self::assertSame(['tenant_id' => 1, 'code' => 'a'], $this->gateway->knownIdentity($row));
+        self::assertSame(['tenant_id' => 1, 'code' => 'a'], $row->takeOriginalPrimary());
         self::assertSame('a', IdentityCompositeRow::find(['tenant_id' => 1, 'code' => 'a'])?->code);
     }
 
@@ -264,7 +236,10 @@ final class IdentityMutationSafetyTest extends TestCase
         self::assertNotSame($row, $read);
         self::assertSame(1, $read?->id);
         self::assertSame(1, $row->id);
-        self::assertSame($row, IdentityMutationRow::find(['id' => 1]));
+        $fresh = IdentityMutationRow::find(['id' => 1]);
+        self::assertNotSame($row, $fresh);
+        self::assertNotSame($read, $fresh);
+        self::assertSame('committed', $fresh?->body);
     }
 
     public function testRefreshAfterLookupKeepsOriginalIdentityValidation(): void
@@ -278,33 +253,33 @@ final class IdentityMutationSafetyTest extends TestCase
         $this->assertRejectedBeforeWrite(static fn () => $first->refresh());
         self::assertSame($before, $this->selects);
         self::assertSame('local draft', $first->body);
-        self::assertSame($second, IdentityMutationRow::find(['id' => 2]));
+        $foundSecond = IdentityMutationRow::find(['id' => 2]);
+        self::assertNotSame($second, $foundSecond);
+        self::assertSame('second', $foundSecond?->body);
 
         $first->id = 1;
         self::assertSame($first, $first->refresh());
         self::assertSame('first', $first->body);
-        self::assertSame($first, IdentityMutationRow::find(['id' => 1]));
-        self::assertSame($before + 1, $this->selects);
+        $foundFirst = IdentityMutationRow::find(['id' => 1]);
+        self::assertNotSame($first, $foundFirst);
+        self::assertSame('first', $foundFirst?->body);
+        self::assertSame($before + 3, $this->selects);
     }
 
-    #[DataProvider('cacheCapacities')]
-    public function testDeleteAndReinsertWithDifferentKeyRestoresOriginalIdentityOnRollback(int $capacity): void
+    public function testDeleteAndReinsertWithDifferentKeyRestoresOriginalIdentityOnRollback(): void
     {
-        $this->useGateway($capacity);
         $row = $this->row('committed');
         try {
-            IdentityMutationRow::transaction(function () use ($row, $capacity): void {
+            IdentityMutationRow::transaction(function () use ($row): void {
                 $row->forceDelete();
                 unset($row->id);
                 $row->body = 'replacement';
                 $row->save();
-                self::assertSame(['id' => 2], $this->gateway->knownIdentity($row));
+                self::assertSame(['id' => 2], $row->takeOriginalPrimary());
                 self::assertNull(IdentityMutationRow::find(['id' => 1]));
                 $found = IdentityMutationRow::find(['id' => 2]);
                 self::assertSame('replacement', $found?->body);
-                if ($capacity > 0) {
-                    self::assertSame($row, $found);
-                }
+                self::assertNotSame($row, $found);
                 throw new \LogicException('rollback new identity');
             });
             self::fail('The transaction must roll back');
@@ -312,14 +287,12 @@ final class IdentityMutationSafetyTest extends TestCase
             self::assertSame('rollback new identity', $e->getMessage());
         }
 
-        self::assertSame(['id' => 1], $this->gateway->knownIdentity($row));
+        self::assertSame(['id' => 1], $row->takeOriginalPrimary());
         self::assertSame(1, $row->id);
         self::assertSame('committed', $row->body);
         $found = IdentityMutationRow::find(['id' => 1]);
         self::assertSame('committed', $found?->body);
-        if ($capacity > 0) {
-            self::assertSame($row, $found);
-        }
+        self::assertNotSame($row, $found);
         self::assertNull(IdentityMutationRow::find(['id' => 2]));
     }
 
@@ -369,11 +342,11 @@ final class IdentityMutationSafetyTest extends TestCase
         }
 
         self::assertSame(1, $row->id);
-        self::assertSame(1, $this->gateway->knownIdentity($row)['id']);
+        self::assertSame(1, $row->takeOriginalPrimary()['id']);
         $row->body = 'retry';
         $row->save();
         self::assertSame(['retry'], $this->bodies());
-        self::assertSame(1, $this->gateway->knownIdentity($row)['id']);
+        self::assertSame(1, $row->takeOriginalPrimary()['id']);
     }
 
     public function testAfterInsertCannotPublishGeneratedKeyMutationAsCacheIdentity(): void
@@ -390,7 +363,7 @@ final class IdentityMutationSafetyTest extends TestCase
         }
 
         self::assertSame(1, $row->takeOriginalPrimary()['id']);
-        self::assertSame(1, $this->gateway->knownIdentity($row)['id']);
+        self::assertSame(1, $row->takeOriginalPrimary()['id']);
         self::assertSame(['inserted'], $this->bodies());
     }
 
@@ -402,8 +375,10 @@ final class IdentityMutationSafetyTest extends TestCase
         $row->save();
 
         self::assertSame(2, $row->id);
-        self::assertSame(['id' => 2], $this->gateway->knownIdentity($row));
-        self::assertSame($row, IdentityMutationRow::find(['id' => 2]));
+        self::assertSame(['id' => 2], $row->takeOriginalPrimary());
+        $found = IdentityMutationRow::find(['id' => 2]);
+        self::assertNotSame($row, $found);
+        self::assertSame('reinsert', $found?->body);
         self::assertSame(['reinsert'], $this->bodies());
     }
 
@@ -421,7 +396,7 @@ final class IdentityMutationSafetyTest extends TestCase
         }
 
         self::assertSame('a', $row->takeOriginalPrimary()['code']);
-        self::assertSame('a', $this->gateway->knownIdentity($row)['code']);
+        self::assertSame('a', $row->takeOriginalPrimary()['code']);
         self::assertSame(['updated'], $this->pdo->query('SELECT body FROM identity_composite')->fetchAll(PDO::FETCH_COLUMN));
     }
 
@@ -438,8 +413,7 @@ final class IdentityMutationSafetyTest extends TestCase
         }
 
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM identity_mutation')->fetchColumn());
-        // 已交付对象的弱身份历史可保留供事务恢复，但绝不能被改成钩子伪造的新主键。
-        self::assertSame(['id' => 1], $this->gateway->knownIdentity($row));
+        self::assertSame([], $row->takeOriginalPrimary());
         self::assertNull(IdentityMutationRow::find(['id' => 999]));
         self::assertTrue($row->isNew());
     }
@@ -461,7 +435,7 @@ final class IdentityMutationSafetyTest extends TestCase
         self::assertSame(['before'], $this->pdo->query('SELECT body FROM identity_composite')->fetchAll(PDO::FETCH_COLUMN));
         self::assertSame('a', $row->code);
         self::assertSame('a', $row->takeOriginalPrimary()['code']);
-        self::assertSame('a', $this->gateway->knownIdentity($row)['code']);
+        self::assertSame('a', $row->takeOriginalPrimary()['code']);
         $row->mutateKeyAfterUpdate = false;
         $row->body = 'retry';
         $row->save();

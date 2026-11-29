@@ -20,7 +20,6 @@ use Pixiaoka\Orm\Exception\OptimisticLockException;
 use Pixiaoka\Orm\Gateway\Connection;
 use Pixiaoka\Orm\Gateway\EntityGateway;
 use Pixiaoka\Orm\Gateway\PdoConnection;
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Metadata\MetadataReader;
 use Pixiaoka\Orm\Session;
 
@@ -93,7 +92,7 @@ final class OrmOptimisticLockTest extends TestCase
         self::assertSame(1, $record->revision);
         self::assertSame($before, $record->takeOriginal());
         self::assertSame(0, $record->afterUpdates);
-        self::assertSame($record, VersionRecord::find(['id' => $record->id]));
+        self::assertNotSame($record, VersionRecord::find(['id' => $record->id]));
 
         try {
             $record->delete();
@@ -183,7 +182,7 @@ final class OrmOptimisticLockTest extends TestCase
         self::assertSame(1, $record->revision);
         self::assertFalse($record->isNew());
         self::assertSame(1, $record->takeOriginal()['revision']);
-        self::assertSame($record, VersionRecord::find(['id' => $id]));
+        self::assertNotSame($record, VersionRecord::find(['id' => $id]));
         self::assertTrue($fresh->isNew());
         self::assertFalse($fresh->propSet('id'));
         self::assertFalse($fresh->propSet('revision'));
@@ -201,7 +200,6 @@ final class OrmOptimisticLockTest extends TestCase
         $record->body = 'committed';
         $record->save();
         $id = $record->id;
-        $this->gateway->clearCache(VersionRecord::class);
         unset($record);
         $loaded = null;
         try {
@@ -277,7 +275,6 @@ final class OrmOptimisticLockTest extends TestCase
             $readBefore->body = 'read-before';
             $readBefore->save();
             $readId = $readBefore->id;
-            $leftGateway->clearCache(VersionRecord::class);
 
             $fresh = new VersionRecord();
             $fresh->body = 'new-row';
@@ -306,7 +303,7 @@ final class OrmOptimisticLockTest extends TestCase
             self::assertSame('committed', $record->body);
             self::assertSame(1, $record->revision);
             self::assertSame($recordOriginal, $record->takeOriginal());
-            self::assertSame($record, VersionRecord::find(['id' => $record->id]));
+            self::assertNotSame($record, VersionRecord::find(['id' => $record->id]));
             self::assertTrue($fresh->isNew());
             self::assertFalse($fresh->propSet('id'));
             self::assertFalse($fresh->propSet('revision'));
@@ -315,7 +312,7 @@ final class OrmOptimisticLockTest extends TestCase
             self::assertSame('read-before', $readInTransaction->body);
             self::assertSame(1, $readInTransaction->revision);
             self::assertSame(['body' => 'read-before', 'revision' => 1], $readInTransaction->takeOriginal());
-            self::assertSame($readInTransaction, VersionRecord::find(['id' => $readId]));
+            self::assertNotSame($readInTransaction, VersionRecord::find(['id' => $readId]));
             self::assertSame(
                 [['committed', 1], ['read-before', 1]],
                 $leftPdo->query('SELECT body, revision FROM version_record ORDER BY id')->fetchAll(PDO::FETCH_NUM),
@@ -362,7 +359,55 @@ final class OrmOptimisticLockTest extends TestCase
             self::assertSame('committed', $entity->takeOriginal()['body']);
             self::assertSame(1, $entity->takeOriginal()['revision']);
         }
-        self::assertSame($record, VersionRecord::find(['id' => $id]));
+        self::assertNotSame($record, VersionRecord::find(['id' => $id]));
+        self::assertSame([['committed', 1]], $this->pdo->query('SELECT body, revision FROM version_record')->fetchAll(PDO::FETCH_NUM));
+    }
+
+    public function testNestedRollbackRestoresAnInstanceFirstReadInsideTheSavepoint(): void
+    {
+        $record = new VersionRecord();
+        $record->body = 'committed';
+        $record->save();
+        $copy = null;
+
+        try {
+            VersionRecord::transaction(static function () use ($record, &$copy): void {
+                $record->body = 'outer';
+                $record->save();
+
+                try {
+                    VersionRecord::transaction(static function () use ($record, &$copy): void {
+                        $copy = VersionRecord::find(['id' => $record->id]);
+                        self::assertNotNull($copy);
+                        self::assertNotSame($record, $copy);
+                        self::assertSame(['body' => 'outer', 'revision' => 2], $copy->takeOriginal());
+                        $copy->body = 'inner';
+                        $copy->save();
+                        self::assertSame(3, $copy->revision);
+                        throw new \RuntimeException('rollback savepoint');
+                    });
+                    self::fail('内层事务必须回滚');
+                } catch (\RuntimeException $e) {
+                    self::assertSame('rollback savepoint', $e->getMessage());
+                }
+
+                self::assertNotNull($copy);
+                self::assertSame('outer', $copy->body);
+                self::assertSame(2, $copy->revision);
+                self::assertSame(['body' => 'outer', 'revision' => 2], $copy->takeOriginal());
+                throw new \RuntimeException('rollback outer');
+            });
+            self::fail('外层事务必须回滚');
+        } catch (\RuntimeException $e) {
+            self::assertSame('rollback outer', $e->getMessage());
+        }
+
+        self::assertNotNull($copy);
+        foreach ([$record, $copy] as $entity) {
+            self::assertSame('committed', $entity->body);
+            self::assertSame(1, $entity->revision);
+            self::assertSame(['body' => 'committed', 'revision' => 1], $entity->takeOriginal());
+        }
         self::assertSame([['committed', 1]], $this->pdo->query('SELECT body, revision FROM version_record')->fetchAll(PDO::FETCH_NUM));
     }
 
@@ -467,7 +512,7 @@ final class OrmOptimisticLockTest extends TestCase
             self::assertSame(2, $other->id);
             self::assertSame(1, $other->revision);
         }
-        self::assertSame($record, VersionRecord::find(['id' => $id]));
+        self::assertNotSame($record, VersionRecord::find(['id' => $id]));
         self::assertSame([['committed', 1]], $this->pdo->query('SELECT body, revision FROM version_record')->fetchAll(PDO::FETCH_NUM));
         $record->body = 'retry after rollback';
         $record->save();
@@ -519,7 +564,7 @@ final class OrmOptimisticLockTest extends TestCase
             self::assertSame('committed', $entity->takeOriginal()['body']);
             self::assertSame(1, $entity->takeOriginal()['revision']);
         }
-        self::assertSame($record, VersionRecord::find(['id' => $id]));
+        self::assertNotSame($record, VersionRecord::find(['id' => $id]));
         self::assertSame([['committed', 1]], $this->pdo->query('SELECT body, revision FROM stable_version_record')->fetchAll(PDO::FETCH_NUM));
     }
 
@@ -613,63 +658,6 @@ final class OrmOptimisticLockTest extends TestCase
             unset($first, $second, $leftGateway, $rightGateway);
             @unlink($path);
         }
-    }
-
-    public function testRollbackPreservesLruOrderAfterRemovingTemporaryRows(): void
-    {
-        $gateway = (new \ReflectionClass(EntityGateway::class))->newInstanceWithoutConstructor();
-        $connection = new \ReflectionProperty(EntityGateway::class, 'connection');
-        $connection->setValue($gateway, new PdoConnection($this->pdo));
-        $cache = new RowCache(2);
-        $cacheProperty = new \ReflectionProperty(EntityGateway::class, 'cache');
-        $cacheProperty->setValue($gateway, $cache);
-        $events = new \ReflectionProperty(EntityGateway::class, 'events');
-        $events->setValue($gateway, new \Pixiaoka\Orm\Observability\EventDispatcher());
-        $clock = new \ReflectionProperty(EntityGateway::class, 'clock');
-        $clock->setValue($gateway, new \Pixiaoka\Orm\Observability\SystemClock());
-        $executor = new \ReflectionProperty(EntityGateway::class, 'executor');
-        $executor->setValue($gateway, new \Pixiaoka\Orm\Gateway\SqlExecutor(
-            $gateway->connection(),
-            $events->getValue($gateway),
-            $clock->getValue($gateway),
-        ));
-        $metadata = new \ReflectionProperty(EntityGateway::class, 'metadata');
-        $metadata->setValue($gateway, new MetadataReader());
-        $caster = new \ReflectionProperty(EntityGateway::class, 'caster');
-        $caster->setValue($gateway, new \Pixiaoka\Orm\Cast\Caster());
-        $transactions = new \ReflectionProperty(EntityGateway::class, 'transactions');
-        $transactions->setValue($gateway, new \Pixiaoka\Orm\Gateway\TransactionManager(
-            $gateway->connection(),
-            $cache,
-            $metadata->getValue($gateway),
-            $caster->getValue($gateway),
-            $executor->getValue($gateway),
-            $events->getValue($gateway),
-            $clock->getValue($gateway),
-        ));
-        Session::use($gateway);
-        $first = new VersionRecord();
-        $first->body = 'first';
-        $first->save();
-        $second = new VersionRecord();
-        $second->body = 'second';
-        $second->save();
-        self::assertSame($first, VersionRecord::find(['id' => $first->id]));
-        self::assertSame($second, VersionRecord::find(['id' => $second->id]));
-        try {
-            VersionRecord::transaction(function (): void {
-                $temporary = new VersionRecord();
-                $temporary->body = 'temporary';
-                $temporary->save();
-                throw new \RuntimeException('rollback cache');
-            });
-        } catch (\RuntimeException) {
-        }
-        $third = new VersionRecord();
-        $third->body = 'third';
-        $third->save();
-        $cacheRows = (new \ReflectionProperty(RowCache::class, 'items'))->getValue($cache);
-        self::assertSame([$second, $third], array_values($cacheRows));
     }
 
     private function valueObjectRecord(): ValueObjectVersionRecord

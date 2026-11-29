@@ -128,7 +128,11 @@ final class SoftDeleteTest extends TestCase
         self::assertNotNull($trashed);
         $trashed->restore();
         self::assertNull($trashed->deleted_at);
-        self::assertSame($trashed, SoftDeleteEntity::find(['id' => $row->id]));
+        $restored = SoftDeleteEntity::find(['id' => $row->id]);
+        self::assertNotNull($restored);
+        self::assertNotSame($trashed, $restored);
+        self::assertSame('first', $restored->name);
+        self::assertNull($restored->deleted_at);
         self::assertSame(1, SoftDeleteEntity::query()->count());
 
         $trashed->delete();
@@ -145,12 +149,18 @@ final class SoftDeleteTest extends TestCase
         self::assertSame(1, SoftDeleteEntity::query()->where('name', 'active')->delete());
         self::assertSame(0, SoftDeleteEntity::query()->where('name', 'active')->delete());
         self::assertNull(SoftDeleteEntity::find(['id' => $active->id]));
-        self::assertSame($other, SoftDeleteEntity::find(['id' => $other->id]));
+        $otherFound = SoftDeleteEntity::find(['id' => $other->id]);
+        self::assertSame('other', $otherFound?->name);
+        self::assertNotSame($other, $otherFound);
         self::assertSame(1, SoftDeleteEntity::query()->onlyTrashed()->count());
 
         self::assertSame(1, SoftDeleteEntity::query()->where('name', 'active')->restore());
         self::assertNull($active->deleted_at);
-        self::assertSame($active, SoftDeleteEntity::find(['id' => $active->id]));
+        $restored = SoftDeleteEntity::find(['id' => $active->id]);
+        self::assertNotNull($restored);
+        self::assertNotSame($active, $restored);
+        self::assertSame('active', $restored->name);
+        self::assertNull($restored->deleted_at);
         self::assertNull($other->deleted_at);
         self::assertSame(2, SoftDeleteEntity::query()->count());
         self::assertSame(0, SoftDeleteEntity::query()->where('name', 'active')->restore());
@@ -219,7 +229,11 @@ final class SoftDeleteTest extends TestCase
             self::assertSame('rollback', $e->getMessage());
         }
         self::assertNull($row->deleted_at);
-        self::assertSame($row, SoftDeleteEntity::find(['id' => $row->id]));
+        $fresh = SoftDeleteEntity::find(['id' => $row->id]);
+        self::assertNotNull($fresh);
+        self::assertNotSame($row, $fresh);
+        self::assertSame('rollback', $fresh->name);
+        self::assertNull($fresh->deleted_at);
         self::assertSame(1, SoftDeleteEntity::query()->count());
     }
 

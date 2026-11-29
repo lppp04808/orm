@@ -353,7 +353,10 @@ final class OrmRelationTest extends TestCase
         $this->pdo->exec("UPDATE relation_versioned_profile SET bio = 'other writer', version = 2 WHERE id = 1");
 
         $customer = RelationCustomer::query()->with('versionedProfile')->where('id', 1)->first();
-        self::assertSame($dirty, $customer?->loadedRelation('versionedProfile'));
+        $fresh = $customer?->loadedRelation('versionedProfile');
+        self::assertNotSame($dirty, $fresh);
+        self::assertSame('other writer', $fresh?->bio);
+        self::assertSame(2, $fresh?->version);
         self::assertSame('local edit', $dirty->bio);
         try {
             $dirty->save();
@@ -388,10 +391,14 @@ final class OrmRelationTest extends TestCase
         self::assertSame('draft', $draft->name);
         $entries = $draft->loadedRelation('entries');
         self::assertCount(2, $entries);
+        $owner = $entries[0]->loadedRelation('owner');
+        self::assertNotSame($draft, $owner);
+        self::assertNotSame($stored, $owner);
+        self::assertSame('A', $owner?->name);
         foreach ($entries as $entry) {
-            self::assertSame($stored, $entry->loadedRelation('owner'));
+            self::assertSame($owner, $entry->loadedRelation('owner'));
         }
-        self::assertSame($stored, RelationTenant::find($identity));
+        self::assertNotSame($stored, RelationTenant::find($identity));
         self::assertSame('A', $stored->name);
     }
 
@@ -503,9 +510,11 @@ final class OrmRelationTest extends TestCase
             }
             self::assertSame('database-name', $target->name);
         }
-        self::assertSame($cached, $target);
-        self::assertSame($cached, RelationCustomer::find(['id' => 1]));
-        self::assertSame('database-name', $cached->name);
+        self::assertNotSame($cached, $target);
+        $found = RelationCustomer::find(['id' => 1]);
+        self::assertNotSame($target, $found);
+        self::assertSame('database-name', $found?->name);
+        self::assertSame('alice', $cached->name);
     }
 
     public function testEagerRefreshDoesNotTreatEquivalentValueObjectsAsLocalChanges(): void
@@ -530,7 +539,9 @@ final class OrmRelationTest extends TestCase
         $loaded = RelationValueObjectParent::query()->with('children')->where('id', $parent->id)->first();
         self::assertNotNull($loaded);
         $refreshed = $loaded->loadedRelation('children')[0];
-        self::assertSame($cached, $refreshed);
+        self::assertNotSame($cached, $refreshed);
+        self::assertSame('2026-08-03 18:20:30.987654', $cached->happened_at->format('Y-m-d H:i:s.u'));
+        self::assertSame('123.45', (string) $cached->amount);
         self::assertSame('2026-08-03 10:20:31', $refreshed->happened_at->format('Y-m-d H:i:s'));
         self::assertSame('456.78', (string) $refreshed->amount);
         self::assertSame('2026-08-03 10:20:31', $refreshed->takeOriginal()['happened_at']->format('Y-m-d H:i:s'));
@@ -586,7 +597,6 @@ final class OrmRelationTest extends TestCase
         RelationProfile::insertAll([['customer_id' => 1, 'bio' => 'retained']]);
         $customer = RelationCustomer::find(['id' => 1])->load('profile');
         $reference = \WeakReference::create($gateway);
-        $gateway->clearCache(RelationCustomer::class);
         Session::discard();
         unset($gateway, $pdo);
         gc_collect_cycles();
@@ -681,18 +691,19 @@ final class OrmRelationTest extends TestCase
         self::assertSame(3, RelationCustomer::query()->count());
     }
 
-    public function testDeletedCachedEntityDoesNotLeaveStaleCacheIdentity(): void
+    public function testDeletedEntityCanBeReinsertedWithANewIdentity(): void
     {
         $customer = RelationCustomer::find(['id' => 1]);
         $customer->delete();
-        $cache = (new \ReflectionProperty(\Pixiaoka\Orm\Gateway\EntityGateway::class, 'cache'))->getValue($this->gateway);
-        $snapshot = $cache->transactionSnapshot();
-        self::assertSame([], $snapshot['items']);
-        self::assertSame([], $snapshot['identities']);
+        self::assertTrue($customer->isNew());
+        self::assertSame([], $customer->takeOriginalPrimary());
+        self::assertNull(RelationCustomer::find(['id' => 1]));
         unset($customer->id);
         $customer->save();
         self::assertSame(4, $customer->id);
-        self::assertSame($customer, RelationCustomer::find(['id' => 4]));
+        $found = RelationCustomer::find(['id' => 4]);
+        self::assertNotSame($customer, $found);
+        self::assertSame('alice', $found?->name);
     }
 
     public function testRefreshDeleteAndSaveDoNotSerializeRelations(): void
@@ -750,8 +761,10 @@ final class OrmRelationTest extends TestCase
         }
         $customer->load(['orders.customer', 'profile']);
         self::assertCount(3, $customer->loadedRelation('orders'));
-        self::assertSame($profile, $customer->loadedRelation('orders')[0]->loadedRelation('customer')->load('profile')->loadedRelation('profile'));
-        self::assertSame($profile, $customer->loadedRelation('profile'));
+        $reloaded = $customer->loadedRelation('profile');
+        self::assertSame($customer, $customer->loadedRelation('orders')[0]->loadedRelation('customer'));
+        self::assertNotSame($profile, $reloaded);
+        self::assertSame($profile->bio, $reloaded->bio);
     }
 
     /** @return array<string, array{string}> */
@@ -943,7 +956,6 @@ final class OrmRelationTest extends TestCase
         $beforeSelects = $this->selects;
         $orders = RelationOrder::query()->get();
         self::assertSame($beforeSelects + 1, $this->selects);
-        self::assertNotSame($cached, $orders[0], '普通查询继续返回新副本');
         try {
             $orders[0]->load(['customer', 'missing']);
             self::fail('兄弟关系失败必须抛异常');
@@ -952,30 +964,32 @@ final class OrmRelationTest extends TestCase
         self::assertSame('alice', $cached->name);
         self::assertSame($profile, $cached->loadedRelation('profile'));
         self::assertFalse($orders[0]->relationLoaded('customer'));
-        self::assertSame($cached, RelationCustomer::find(['id' => 1]));
-        self::assertSame('alice', RelationCustomer::find(['id' => 1])->name);
+        self::assertSame('database-name', RelationCustomer::find(['id' => 1])->name);
 
         $orders[0]->load('customer');
-        self::assertSame($cached, $orders[0]->loadedRelation('customer'));
-        self::assertSame('database-name', $cached->name);
+        $target = $orders[0]->loadedRelation('customer');
+        self::assertNotSame($cached, $target);
+        self::assertSame('database-name', $target->name);
+        self::assertSame('alice', $cached->name);
         self::assertSame($profile, $cached->loadedRelation('profile'));
     }
 
-    public function testRelationRefreshPreservesDirtyFieldsAndFlushesEvictedCopies(): void
+    public function testSeparateRelationLoadsReadFreshRowsWithoutChangingExistingInstances(): void
     {
-        $cached = RelationCustomer::find(['id' => 1]);
-        $cached->name = 'local-draft';
-        $this->pdo->exec("UPDATE relation_customer SET name = 'alice' WHERE id = 1");
-        $order = RelationOrder::query()->with('customer')->where('id', 1)->first();
-        self::assertSame($cached, $order->loadedRelation('customer'));
-        self::assertSame('local-draft', $cached->name);
-        self::assertSame('alice', $cached->takeOriginal()['name']);
+        $customer = RelationCustomer::find(['id' => 1]);
+        $customer->name = 'local-draft';
+        $query = RelationOrder::query()->with('customer')->where('id', 1);
+        $first = $query->first()->loadedRelation('customer');
+        self::assertNotSame($customer, $first);
+        self::assertSame('alice', $first->name);
 
-        RelationCustomer::flushCache();
-        $evicted = RelationOrder::query()->with('customer')->where('id', 1)->first();
-        self::assertNotSame($cached, $evicted->loadedRelation('customer'));
-        self::assertSame('local-draft', $cached->name, 'flushCache 不得修改仍被调用方持有的旧对象');
-        self::assertSame('alice', $evicted->loadedRelation('customer')->name);
+        $this->pdo->exec("UPDATE relation_customer SET name = 'database-name' WHERE id = 1");
+        $second = $query->first()->loadedRelation('customer');
+        self::assertNotSame($first, $second);
+        self::assertSame('database-name', $second->name);
+        self::assertSame('alice', $first->name);
+        self::assertSame('local-draft', $customer->name);
+        self::assertSame('alice', $customer->takeOriginal()['name']);
     }
 
     public function testConstraintCannotReenterLoaderAndFailureCanRetry(): void
@@ -996,25 +1010,41 @@ final class OrmRelationTest extends TestCase
         self::assertCount(3, $customer->loadedRelation('orders'));
     }
 
-    public function testRollbackRestoresCanonicalTargetAndRelationsLoadedInTransaction(): void
+    public function testRollbackRestoresHeldTargetAndRelationsLoadedInTransaction(): void
     {
-        $cached = RelationCustomer::find(['id' => 1])->load('profile');
-        $profile = $cached->loadedRelation('profile');
-        $this->pdo->exec("UPDATE relation_customer SET name = 'database-name' WHERE id = 1");
+        $customer = RelationCustomer::find(['id' => 1])->load('profile');
+        $profile = $customer->loadedRelation('profile');
+        $copy = RelationCustomer::find(['id' => 1])->load('orders');
+        $orders = $copy->loadedRelation('orders');
+        self::assertNotSame($customer, $copy);
+        $order = RelationOrder::find(['id' => 1]);
         try {
-            RelationCustomer::transaction(static function () use ($cached): void {
-                $order = RelationOrder::query()->with('customer')->where('id', 1)->first();
-                self::assertSame($cached, $order->loadedRelation('customer'));
-                self::assertSame('database-name', $cached->name);
+            RelationCustomer::transaction(static function () use ($customer, $copy, $order): void {
+                $customer->name = 'transaction-name';
+                $customer->save();
+                $copy->refresh()->load('profile');
+                self::assertSame('transaction-name', $copy->name);
+                self::assertTrue($copy->relationLoaded('profile'));
+                $order->load('customer');
+                $target = $order->loadedRelation('customer');
+                self::assertNotSame($customer, $target);
+                self::assertSame('transaction-name', $target->name);
                 throw new \RuntimeException('rollback relation graph');
             });
+            self::fail('事务必须回滚');
         } catch (\RuntimeException $e) {
             self::assertSame('rollback relation graph', $e->getMessage());
         }
-        self::assertSame('alice', $cached->name);
-        self::assertSame($profile, $cached->loadedRelation('profile'));
-        self::assertSame($cached, RelationCustomer::find(['id' => 1]));
-        self::assertSame('alice', RelationCustomer::find(['id' => 1])->name);
+        self::assertSame('alice', $customer->name);
+        self::assertSame($profile, $customer->loadedRelation('profile'));
+        self::assertFalse($customer->relationLoaded('orders'));
+        self::assertSame('alice', $copy->name);
+        self::assertSame($orders, $copy->loadedRelation('orders'));
+        self::assertFalse($copy->relationLoaded('profile'));
+        self::assertFalse($order->relationLoaded('customer'));
+        $found = RelationCustomer::find(['id' => 1]);
+        self::assertNotSame($customer, $found);
+        self::assertSame('alice', $found?->name);
     }
 
     public function testRejectsUnknownRelationWithoutSql(): void
@@ -1106,26 +1136,29 @@ final class OrmRelationTest extends TestCase
         )->get(), 'id'));
     }
 
-    public function testCanonicalRefreshInvalidatesOnlyRelationsWithChangedPersistentKeys(): void
+    public function testExplicitRefreshInvalidatesRelationsWithChangedPersistentKeys(): void
     {
         $order = RelationOrder::query()->where('id', 1)->first()->load('customer');
         $alice = $order->loadedRelation('customer');
         $profile = $alice->load('profile')->loadedRelation('profile');
-        $order->status = 'local-draft';
         $this->pdo->exec('UPDATE relation_order SET customer_id = 2 WHERE id = 1');
 
         $bob = RelationCustomer::query()->with('orders')->where('id', 2)->first();
-        self::assertSame($order, $bob?->loadedRelation('orders')[0]);
-        self::assertSame(2, $order->customer_id);
-        self::assertSame('local-draft', $order->status, '刷新不得覆盖未保存字段');
-        self::assertFalse($order->relationLoaded('customer'));
-        self::assertTrue($alice->relationLoaded('profile'));
-        self::assertSame($profile, $alice->loadedRelation('profile'));
+        $freshOrder = $bob?->loadedRelation('orders')[0];
+        self::assertNotSame($order, $freshOrder);
+        self::assertSame(2, $freshOrder?->customer_id);
+        self::assertSame(1, $order->customer_id);
+        self::assertSame($alice, $order->loadedRelation('customer'));
 
+        self::assertSame($order, $order->refresh());
+        self::assertSame(2, $order->customer_id);
         $order->load('customer');
-        self::assertSame($bob, $order->loadedRelation('customer'));
+        $freshBob = $order->loadedRelation('customer');
+        self::assertNotSame($bob, $freshBob);
+        self::assertSame(2, $freshBob?->id);
         self::assertSame(2, $order->takeOriginal()['customer_id']);
         self::assertSame('paid', $order->takeOriginal()['status']);
+        self::assertSame($profile, $alice->loadedRelation('profile'));
     }
 
     public function testNestedGraphUsesRefreshedKeysInsteadOfInstallingStaleChildren(): void
@@ -1135,10 +1168,12 @@ final class OrmRelationTest extends TestCase
         $this->pdo->exec('UPDATE relation_order SET customer_id = 2 WHERE id = 1');
 
         $bob = RelationCustomer::query()->with('orders.customer')->where('id', 2)->first();
-        self::assertSame($order, $bob?->loadedRelation('orders')[0]);
-        self::assertSame($bob, $order->loadedRelation('customer'));
-        self::assertSame(2, $order->loadedRelation('customer')?->id);
-        self::assertSame(2, $order->customer_id);
+        $fresh = $bob?->loadedRelation('orders')[0];
+        self::assertNotSame($order, $fresh);
+        self::assertSame($bob, $fresh?->loadedRelation('customer'));
+        self::assertSame(2, $fresh?->customer_id);
+        self::assertSame(1, $order->loadedRelation('customer')?->id);
+        self::assertSame(1, $order->customer_id);
     }
 
     public function testChangedKeysAreRestoredAfterFailedGraphAndTransactionRollback(): void
@@ -1154,12 +1189,14 @@ final class OrmRelationTest extends TestCase
         }
         self::assertSame(1, $order->customer_id);
         self::assertSame($alice, $order->loadedRelation('customer'));
-        self::assertSame($order, RelationOrder::find(['id' => 1]));
+        $fresh = RelationOrder::find(['id' => 1]);
+        self::assertNotSame($order, $fresh);
+        self::assertSame(2, $fresh?->customer_id);
 
         try {
             RelationOrder::transaction(static function () use ($order): void {
-                $bob = RelationCustomer::query()->with('orders.customer')->where('id', 2)->first();
-                self::assertSame($bob, $order->loadedRelation('customer'));
+                $order->refresh()->load('customer');
+                self::assertSame(2, $order->loadedRelation('customer')?->id);
                 self::assertSame(2, $order->customer_id);
                 throw new \RuntimeException('rollback changed relation key');
             });
@@ -1169,6 +1206,8 @@ final class OrmRelationTest extends TestCase
         }
         self::assertSame(1, $order->customer_id);
         self::assertSame($alice, $order->loadedRelation('customer'));
-        self::assertSame($order, RelationOrder::find(['id' => 1]));
+        $reread = RelationOrder::find(['id' => 1]);
+        self::assertNotSame($order, $reread);
+        self::assertSame(2, $reread?->customer_id);
     }
 }

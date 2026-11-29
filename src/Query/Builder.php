@@ -565,15 +565,6 @@ final class Builder
         ];
     }
 
-    /** @internal 关系子查询只在整棵关系图成功后发布，不能提前覆盖缓存身份。 @return list<T> */
-    public function withoutCache(): array
-    {
-        $this->compiler->assertDeferredRelationExecution($this->state);
-        $this->compiler->assertHydratable($this->state);
-
-        return $this->gateway->executeQuery($this->class, $this->build(), cache: false);
-    }
-
     /** @internal 关系 Loader 只读检查，不改变查询。 */
     public function relationShape(): array
     {
@@ -651,7 +642,6 @@ final class Builder
             $this->class,
             $this->build(),
             $this->state->eagerRelations,
-            $this->state->cacheSoftDeleteMode,
         );
     }
 
@@ -666,7 +656,6 @@ final class Builder
             $this->class,
             $clone->build(),
             $this->state->eagerRelations,
-            $this->state->cacheSoftDeleteMode,
         );
     }
 
@@ -741,7 +730,6 @@ final class Builder
     public function withTrashed(): self
     {
         $this->state->softDeleteMode = 'with';
-        $this->state->cacheSoftDeleteMode = 'with';
 
         return $this;
     }
@@ -753,7 +741,6 @@ final class Builder
             throw new InvalidArgumentException($this->class . ' does not declare a soft-delete field');
         }
         $this->state->softDeleteMode = 'only';
-        $this->state->cacheSoftDeleteMode = 'only';
 
         return $this;
     }
@@ -767,7 +754,6 @@ final class Builder
             throw new InvalidArgumentException($this->class . ' does not declare a soft-delete field');
         }
         $this->state->softDeleteMode = 'only';
-        $this->state->cacheSoftDeleteMode = 'only';
 
         return $this->gateway->executeRestore($this);
     }

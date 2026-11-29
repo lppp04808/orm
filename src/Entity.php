@@ -306,7 +306,7 @@ abstract class Entity
 
     /**
      * 从属性名或真实列名构造未持久化实体；完整校验和转换后才统一赋值。
-     * 不读取 Session，不绑定 Gateway，不写行缓存，也不触发生命周期钩子。
+     * 不读取 Session，不绑定 Gateway，不登记持久化身份，也不触发生命周期钩子。
      *
      * @param array<string, mixed> $data
      */
@@ -442,12 +442,6 @@ abstract class Entity
         ?array $conflictColumns = null,
     ): int {
         return Session::get()->gateway->upsert(static::class, $values, $updateColumns, $conflictColumns);
-    }
-
-    /** @internal 原始写操作绕过模型身份，调用方可显式清理该模型的进程内缓存。 */
-    public static function flushCache(): void
-    {
-        Session::get()->gateway->clearCache(static::class);
     }
 
     /** 事务。嵌套调用只在最外层提交/回滚。 */

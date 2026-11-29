@@ -14,9 +14,9 @@ An attribute-driven Active Record ORM for PHP 8.3+, built on PDO with zero runti
 - **Strict persistence types:** native PHP properties, JSON, backed enums, Decimal, and custom `Castable` values.
 - **Flexible identities:** generated keys and ordered composite natural keys with complete-key validation.
 - **Efficient writes:** semantic dirty tracking, optimistic locking, soft deletion, UPSERT, and batch inserts.
-- **Safe transactions:** nested SAVEPOINTs and rollback restoration for fields, snapshots, and cached identities.
-- **Predictable queries:** read-only relations, eager loading, relation filters, advanced SQL, and raw results.
-- **Runtime ready:** Fiber/coroutine-aware named sessions, O(1) LRU row/statement caches, metadata cache, and observability.
+- **Safe transactions:** nested SAVEPOINTs and rollback restoration for fields and entity snapshots.
+- **Predictable queries:** fresh entity reads, read-only relations, eager loading, relation filters, advanced SQL, and raw results.
+- **Runtime ready:** Fiber/coroutine-aware named sessions, an O(1) LRU statement cache, metadata cache, and observability.
 
 The library does not require a framework, create PDO connections implicitly, or impose a connection pool.
 Schema inspection, model generation, and schema-diff previews are included for development workflows.
@@ -116,7 +116,7 @@ For Chinese, read the [Chinese home page](./README.zh-CN.md) or [complete Chines
 
 A sequential local Docker snapshot with PHP 8.3.13, native prepares, 500 rows, one warmup, and five measured rounds. SQLite is in-memory; MySQL 8.4.13 and PostgreSQL 16.16 use separate local containers. Values are median milliseconds, not production guarantees.
 
-Native PDO and full ORM paths with statement cache 64:
+Historical native PDO and full ORM measurements with a 64-entry statement cache, taken before the entity-result cache was removed:
 
 | Scenario | SQLite 3.45.3 PDO / ORM | MySQL PDO / ORM | PostgreSQL PDO / ORM |
 |---|---:|---:|---:|
@@ -125,7 +125,7 @@ Native PDO and full ORM paths with statement cache 64:
 | 500 PK reads | 1.880 / 6.334 | 75.368 / 47.457 | 101.454 / 51.947 |
 | 200 atomic increments | 0.591 / 1.866 | 37.193 / 22.720 | 46.725 / 20.439 |
 
-The PDO PK path fetches arrays. The ORM benchmark clears the row cache before each `Entity::find()` to measure cache misses and entity hydration. ORM increments use `Builder::increment()`, while the PDO reference executes equivalent parameterized SQL. Absolute times across different database backends are not comparable as ORM overhead.
+The historical PDO PK path fetched arrays. The historical ORM PK path cleared the entity-result cache before each `Entity::find()`. Run `php bench/benchmark.php --driver=sqlite` for the current ORM paths, including distinct and repeated key lookups. Both execute SQL and hydrate an entity on every lookup. ORM increments use `Builder::increment()`, while the PDO reference executes equivalent parameterized SQL.
 
 The same low-level SQL, with a new connection wrapper per round:
 

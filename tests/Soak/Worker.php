@@ -256,7 +256,6 @@ final class Worker
     private function contention(int $worker): void
     {
         $id = $this->config['accounts'] + 1 + ($worker % 2);
-        SoakAccount::flushCache();
         $stale = SoakAccount::find(['id' => $id]);
         if ($stale === null) {
             throw new \RuntimeException('竞争账户不存在');

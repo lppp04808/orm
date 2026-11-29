@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Pixiaoka\Orm\Relation;
 
-use Pixiaoka\Orm\Cache\RowCache;
 use Pixiaoka\Orm\Entity;
 use Pixiaoka\Orm\Exception\RelationException;
 use Pixiaoka\Orm\Gateway\EntityGateway;
+use Pixiaoka\Orm\Gateway\EntityIdentityTracker;
 use Pixiaoka\Orm\Metadata\RelationMeta;
 use Pixiaoka\Orm\Query\Builder;
 
@@ -25,12 +25,6 @@ final class Loader
 
     /** @var array<string, array{fresh: Entity}> 成功时统一发布的关系目标。 */
     private array $publish = [];
-
-    /** @var list<Entity> 本次主查询对象优先于旧 RowCache，保证反向关系指向本次结果。 */
-    private array $sources = [];
-
-    /** @var array|null 预加载只读阶段可能合并旧对象，失败须恢复缓存身份和 LRU。 */
-    private ?array $cacheSnapshot = null;
 
     /** @var list<array{entity: Entity, name: string, value: Entity|array|null}> 整棵关系树成功后才安装。 */
     private array $pending = [];
@@ -61,33 +55,28 @@ final class Loader
         $this->pending = [];
         $this->targetStates = [];
         $this->publish = [];
-        $this->sources = $entities;
-        $this->cacheSnapshot = null;
         try {
             $this->registerTargets($entities);
             // 先规范化整个配置，避免主查询后才发现无效路径。
             $tree = $this->normalize($relations);
-            $this->cacheSnapshot = $this->gateway->relationCacheSnapshot();
             $this->loadLevel($entities, $tree, $class);
             // 保存基线早于任何字段合并，以便失败及物理事务回滚都恢复同一状态。
-            foreach ($this->sources as $source) {
+            foreach ($entities as $source) {
                 $this->remember($source);
                 $this->gateway->recordRelationState($source);
             }
             foreach ($this->publish as $key => $publication) {
-                $target = $this->identities[$key];
-                $this->prepareTarget($target, $publication['fresh']);
-                $this->gateway->publishRelationTarget($target);
+                $this->prepareTarget($this->identities[$key], $publication['fresh']);
             }
             foreach ($this->pending as $loaded) {
                 $loaded['entity']->setLoadedRelation($loaded['name'], $loaded['value']);
             }
+            foreach ($this->publish as $key => $_) {
+                $this->gateway->publishRelationTarget($this->identities[$key]);
+            }
         } catch (\Throwable $e) {
             foreach (array_reverse($this->targetStates) as $target) {
                 $target['entity']->restoreState($target['state'], $this->gateway->meta($target['entity']::class));
-            }
-            if ($this->cacheSnapshot !== null) {
-                $this->gateway->restoreRelationCache($this->cacheSnapshot);
             }
             throw $e;
         } finally {
@@ -95,8 +84,6 @@ final class Loader
             $this->pending = [];
             $this->targetStates = [];
             $this->publish = [];
-            $this->sources = [];
-            $this->cacheSnapshot = null;
         }
     }
 
@@ -108,7 +95,7 @@ final class Loader
             }
             $this->gateway->assertPersistedIdentity($entity);
             $identity = $this->gateway->relationIdentity($entity::class, $this->identityValues($entity));
-            $this->identities[RowCache::key($entity::class, $identity)] ??= $entity;
+            $this->identities[EntityIdentityTracker::key($entity::class, $identity)] ??= $entity;
         }
     }
 
@@ -207,7 +194,7 @@ final class Loader
                 if ($spec->children !== []) {
                     // 子查询必须读取已合并的新关联键；失败时仍由上面的完整状态快照恢复。
                     foreach ($fetched['related'] as $target) {
-                        $identity = RowCache::key(
+                        $identity = EntityIdentityTracker::key(
                             $target::class,
                             $this->gateway->relationIdentity($target::class, $this->identityValues($target)),
                         );
@@ -254,7 +241,7 @@ final class Loader
                 }
                 foreach ($this->gateway->executeRelationBatch($query, $relation->targetKey, $chunk) as $row) {
                     $target = $row['entity'];
-                    $identity = RowCache::key(
+                    $identity = EntityIdentityTracker::key(
                         $relation->target,
                         $this->gateway->relationIdentity($relation->target, $this->identityValues($target)),
                     );
@@ -276,10 +263,7 @@ final class Loader
             }
             $children = [];
             foreach ($matches as $key => $fresh) {
-                $child = $this->identities[$key] ??= $this->gateway->relationTarget(
-                    $relation->target,
-                    $this->gateway->relationIdentity($relation->target, $this->identityValues($fresh)),
-                ) ?? $fresh;
+                $child = $this->identities[$key] ??= $fresh;
                 $this->publish[$key] ??= ['fresh' => $fresh];
                 $children[] = $child;
                 if (!isset($identities[$key])) {
