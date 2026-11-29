@@ -114,34 +114,63 @@ For Chinese, read the [Chinese home page](./README.zh-CN.md) or [complete Chines
 
 ## PDO, ORM, and statement-cache benchmark
 
-A sequential local Docker snapshot with PHP 8.3.13, native prepares, 500 rows, one warmup, and five measured rounds. SQLite is in-memory; MySQL 8.4.13 and PostgreSQL 16.16 use separate local containers. Values are median milliseconds, not production guarantees.
+Measured sequentially in local Docker on 2026-11-29 using source revision `890647f`, PHP 8.3.13 (Linux x86_64), CLI OPcache, and native prepares. SQLite 3.45.3 ran in memory. MySQL 8.4.13 and PostgreSQL 16.16 ran in separate local containers. Both scripts used one warmup and five timed rounds per scenario. All values below are local medians in milliseconds per scenario.
 
-Historical native PDO and full ORM measurements with a 64-entry statement cache, taken before the entity-result cache was removed:
+### ORM microbenchmark
 
-| Scenario | SQLite 3.45.3 PDO / ORM | MySQL PDO / ORM | PostgreSQL PDO / ORM |
+`bench/benchmark.php` uses a fixture of 1,000 authors and one article per author. Each ORM round uses a new Gateway with the default 64-entry prepared-statement cache.
+
+| Scenario | SQLite | MySQL | PostgreSQL |
 |---|---:|---:|---:|
-| 500 array reads | 0.136 / 0.180 | 0.367 / 0.504 | 0.515 / 0.565 |
-| 500 entities | — / 2.439 | — / 2.620 | — / 2.684 |
-| 500 PK reads | 1.880 / 6.334 | 75.368 / 47.457 | 101.454 / 51.947 |
-| 200 atomic increments | 0.591 / 1.866 | 37.193 / 22.720 | 46.725 / 20.439 |
+| PDO `fetchAll()` (1,000 rows) | 0.553 | 0.904 | 1.066 |
+| `Builder::rows()` (1,000 rows) | 0.605 | 0.932 | 0.908 |
+| `Builder::get()` (1,000 entities) | 7.710 | 7.984 | 7.726 |
+| PDO lookup, 500 distinct primary keys | 0.532 | 29.407 | 33.103 |
+| `Entity::find()`, 500 distinct primary keys | 8.233 | 47.084 | 50.316 |
+| PDO lookup, same primary key 500 times | 0.501 | 29.304 | 33.309 |
+| `Entity::find()`, same primary key 500 times | 8.254 | 46.621 | 50.385 |
+| Eager load articles for 500 authors | 35.892 | 36.471 | 34.837 |
+| Eager load articles for 1,000 authors | 86.918 | 121.148 | 75.290 |
+| `insertAll()` (500 rows) | 38.899 | 13.926 | 20.114 |
+| `save()` loop (500 inserts) | 40.171 | 65.667 | 65.708 |
+| `increment()` (200 updates) | 1.952 | 20.787 | 19.840 |
 
-The historical PDO PK path fetched arrays. The historical ORM PK path cleared the entity-result cache before each `Entity::find()`. Run `php bench/benchmark.php --driver=sqlite` for the current ORM paths, including distinct and repeated key lookups. Both execute SQL and hydrate an entity on every lookup. ORM increments use `Builder::increment()`, while the PDO reference executes equivalent parameterized SQL.
+The PDO primary-key reference prepares once per round and fetches arrays. Both `Entity::find()` scenarios execute 500 `SELECT` statements per round and hydrate 500 independent entities. Eager loading executes two SQL statements at both fixture sizes on all three backends. The write timings exclude fixture setup and the outer transaction's start and rollback.
 
-The same low-level SQL, with a new connection wrapper per round:
+### Prepared-statement cache
 
-| Scenario | Backend | Native PDO | Cache 0 | Cache 64 |
+`bench/statement_cache.php` uses a separate 500-row fixture. Native PDO prepares on each execution. Cache 0 and Cache 64 run the same SQL through a new `PdoConnection` per round with the indicated capacity.
+
+| Backend | Scenario | Native PDO | Cache 0 | Cache 64 |
 |---|---|---:|---:|---:|
-| 500 PK array reads | SQLite | 1.880 ms | 1.893 ms | 0.574 ms |
-| 200 updates | SQLite | 0.591 ms | 0.646 ms | 0.255 ms |
-| 500 array reads | SQLite | 0.136 ms | 0.129 ms | 0.130 ms |
-| 500 PK array reads | MySQL | 75.368 ms | 66.075 ms | 31.825 ms |
-| 200 updates | MySQL | 37.193 ms | 37.159 ms | 21.118 ms |
-| 500 array reads | MySQL | 0.367 ms | 0.397 ms | 0.351 ms |
-| 500 PK array reads | PostgreSQL | 101.454 ms | 101.853 ms | 36.194 ms |
-| 200 updates | PostgreSQL | 46.725 ms | 43.159 ms | 16.884 ms |
-| 500 array reads | PostgreSQL | 0.515 ms | 0.454 ms | 0.419 ms |
+| SQLite | 500 primary-key array lookups | 1.910 | 1.947 | 0.698 |
+| SQLite | 200 updates | 0.561 | 0.614 | 0.308 |
+| SQLite | Read 500 rows as arrays | 0.130 | 0.132 | 0.125 |
+| MySQL | 500 primary-key array lookups | 59.489 | 59.695 | 30.070 |
+| MySQL | 200 updates | 31.057 | 32.960 | 18.321 |
+| MySQL | Read 500 rows as arrays | 0.350 | 0.373 | 0.324 |
+| PostgreSQL | 500 primary-key array lookups | 91.754 | 101.753 | 34.034 |
+| PostgreSQL | 200 updates | 40.581 | 56.998 | 19.668 |
+| PostgreSQL | Read 500 rows as arrays | 0.556 | 0.518 | 0.387 |
 
-Reproduce with `php bench/statement_cache.php sqlite|mysql|pgsql`; external databases use `BENCH_DSN`, `BENCH_USER`, and `BENCH_PASSWORD`. PostgreSQL retained one server-side prepared statement across repeated executions. The tested pdo_mysql mysqlnd driver still issued server PREPARE after cursor cleanup even when reusing the same statement object; these timings do not prove eliminated MySQL server PREPARE round trips. See the [statement-cache guide](./USAGE.md#statement-cache) for configuration and lifecycle.
+The same script also measures full ORM paths with Cache 64 on that smaller fixture.
+
+| Scenario | SQLite | MySQL | PostgreSQL |
+|---|---:|---:|---:|
+| `Entity::find()` (500 distinct primary keys) | 5.844 | 42.069 | 51.362 |
+| `increment()` (200 updates) | 1.885 | 21.117 | 20.741 |
+| `Builder::rows()` (500 rows) | 0.160 | 0.419 | 0.642 |
+| `Builder::get()` (500 entities) | 2.058 | 2.291 | 2.380 |
+
+Run both scripts from the repository root:
+
+```bash
+driver=sqlite
+php -d opcache.enable_cli=1 bench/benchmark.php --driver="$driver" --rows=1000 --rounds=5 --warmup=1
+php -d opcache.enable_cli=1 bench/statement_cache.php "$driver"
+```
+
+For `mysql` or `pgsql`, set `driver` accordingly and export `BENCH_DSN`, `BENCH_USER`, and `BENCH_PASSWORD` for a test database where the scripts can create and drop their benchmark tables. See the [statement-cache guide](./USAGE.md#statement-cache) for configuration and driver behavior.
 
 ## Local Tests
 

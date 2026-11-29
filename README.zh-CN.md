@@ -114,34 +114,63 @@ Session::scope(new EntityGateway(new PdoConnection($pdo)), function (): void {
 
 ## PDO、ORM 与语句缓存基准
 
-本机 Docker 顺序测量快照：PHP 8.3.13、原生预处理、500 行数据、1 轮预热和 5 轮测量。SQLite 使用内存库；MySQL 8.4.13 和 PostgreSQL 16.16 使用独立本地容器。数值为毫秒中位数，不代表生产环境容量保证。
+2026-11-29 在本机 Docker 中以源码提交 `890647f` 顺序测量，使用 PHP 8.3.13（Linux x86_64）、CLI OPcache 和 PDO 原生预处理。SQLite 3.45.3 使用内存库，MySQL 8.4.13 和 PostgreSQL 16.16 分别运行在独立的本地容器中。两套脚本均按场景预热 1 轮、计时 5 轮。以下均为每个场景一次完整运行的耗时中位数，单位为毫秒。
 
-移除实体结果缓存之前测得的原生 PDO 与完整 ORM 数据，ORM 启用了容量为 64 的语句缓存。
+### ORM 微基准
 
-| 场景 | SQLite 3.45.3 PDO / ORM | MySQL PDO / ORM | PostgreSQL PDO / ORM |
+`bench/benchmark.php` 使用 1,000 位作者的数据，每位作者对应一篇文章。每轮 ORM 测量创建新的 Gateway，使用默认容量为 64 的预处理语句缓存。
+
+| 场景 | SQLite | MySQL | PostgreSQL |
 |---|---:|---:|---:|
-| 500 行数组读取 | 0.136 / 0.180 | 0.367 / 0.504 | 0.515 / 0.565 |
-| 500 个实体读取 | — / 2.439 | — / 2.620 | — / 2.684 |
-| 500 次主键读取 | 1.880 / 6.334 | 75.368 / 47.457 | 101.454 / 51.947 |
-| 200 次原子自增 | 0.591 / 1.866 | 37.193 / 22.720 | 46.725 / 20.439 |
+| PDO `fetchAll()`（1,000 行） | 0.553 | 0.904 | 1.066 |
+| `Builder::rows()`（1,000 行） | 0.605 | 0.932 | 0.908 |
+| `Builder::get()`（1,000 个实体） | 7.710 | 7.984 | 7.726 |
+| PDO 查询 500 个不同主键 | 0.532 | 29.407 | 33.103 |
+| `Entity::find()` 查询 500 个不同主键 | 8.233 | 47.084 | 50.316 |
+| PDO 重复查询同一主键 500 次 | 0.501 | 29.304 | 33.309 |
+| `Entity::find()` 重复查询同一主键 500 次 | 8.254 | 46.621 | 50.385 |
+| 预加载 500 位作者的文章 | 35.892 | 36.471 | 34.837 |
+| 预加载 1,000 位作者的文章 | 86.918 | 121.148 | 75.290 |
+| `insertAll()` 批量插入 500 行 | 38.899 | 13.926 | 20.114 |
+| `save()` 逐条插入 500 行 | 40.171 | 65.667 | 65.708 |
+| `increment()` 更新 200 行 | 1.952 | 20.787 | 19.840 |
 
-历史基准中，PDO 主键路径读取数组，ORM 主键路径在每次 `Entity::find()` 前清空实体结果缓存。可运行 `php bench/benchmark.php --driver=sqlite` 测量当前 ORM 路径，其中不同主键和重复主键查找都逐次执行 SQL 并水合实体。ORM 自增使用 `Builder::increment()`，PDO 对照执行等价的参数化 SQL。
+PDO 主键查询在每轮预处理一次，返回数组。两种 `Entity::find()` 场景每轮均执行 500 条 `SELECT`，并水合 500 个独立实体。三种数据库在两种预加载规模下均执行 2 条 SQL。写入耗时不含测试数据准备及外层事务的开启和回滚。
 
-同一低层 SQL 的连接层对照，每轮使用新的连接封装：
+### 预处理语句缓存
 
-| 场景 | 后端 | 原生 PDO | 缓存 0 | 缓存 64 |
+`bench/statement_cache.php` 使用独立的 500 行测试数据。原生 PDO 路径每次执行前都调用 `prepare()`。缓存 0 和缓存 64 每轮创建一个相应容量的 `PdoConnection`，执行同样的 SQL。
+
+| 数据库 | 场景 | 原生 PDO | 缓存 0 | 缓存 64 |
 |---|---|---:|---:|---:|
-| 500 次主键数组读取 | SQLite | 1.880 ms | 1.893 ms | 0.574 ms |
-| 200 次更新 | SQLite | 0.591 ms | 0.646 ms | 0.255 ms |
-| 500 行数组读取 | SQLite | 0.136 ms | 0.129 ms | 0.130 ms |
-| 500 次主键数组读取 | MySQL | 75.368 ms | 66.075 ms | 31.825 ms |
-| 200 次更新 | MySQL | 37.193 ms | 37.159 ms | 21.118 ms |
-| 500 行数组读取 | MySQL | 0.367 ms | 0.397 ms | 0.351 ms |
-| 500 次主键数组读取 | PostgreSQL | 101.454 ms | 101.853 ms | 36.194 ms |
-| 200 次更新 | PostgreSQL | 46.725 ms | 43.159 ms | 16.884 ms |
-| 500 行数组读取 | PostgreSQL | 0.515 ms | 0.454 ms | 0.419 ms |
+| SQLite | 按主键读取数组 500 次 | 1.910 | 1.947 | 0.698 |
+| SQLite | 更新 200 行 | 0.561 | 0.614 | 0.308 |
+| SQLite | 读取 500 行数组 | 0.130 | 0.132 | 0.125 |
+| MySQL | 按主键读取数组 500 次 | 59.489 | 59.695 | 30.070 |
+| MySQL | 更新 200 行 | 31.057 | 32.960 | 18.321 |
+| MySQL | 读取 500 行数组 | 0.350 | 0.373 | 0.324 |
+| PostgreSQL | 按主键读取数组 500 次 | 91.754 | 101.753 | 34.034 |
+| PostgreSQL | 更新 200 行 | 40.581 | 56.998 | 19.668 |
+| PostgreSQL | 读取 500 行数组 | 0.556 | 0.518 | 0.387 |
 
-可运行 `php bench/statement_cache.php sqlite|mysql|pgsql` 复测；外部数据库通过 `BENCH_DSN`、`BENCH_USER`、`BENCH_PASSWORD` 配置。PostgreSQL 在重复执行期间保留了一个服务端预备语句。实测 pdo_mysql 的 mysqlnd 驱动即使复用同一语句对象，在游标清理后仍会发起服务端 PREPARE；这些耗时不能证明消除了 MySQL 服务端 PREPARE 往返。配置与生命周期见[语句缓存手册](./USAGE.zh-CN.md#语句缓存)。
+同一脚本还在这组 500 行数据上测量了语句缓存容量为 64 时的完整 ORM 路径。
+
+| 场景 | SQLite | MySQL | PostgreSQL |
+|---|---:|---:|---:|
+| `Entity::find()` 查询 500 个不同主键 | 5.844 | 42.069 | 51.362 |
+| `increment()` 更新 200 行 | 1.885 | 21.117 | 20.741 |
+| `Builder::rows()`（500 行） | 0.160 | 0.419 | 0.642 |
+| `Builder::get()`（500 个实体） | 2.058 | 2.291 | 2.380 |
+
+在仓库根目录运行两套脚本：
+
+```bash
+driver=sqlite
+php -d opcache.enable_cli=1 bench/benchmark.php --driver="$driver" --rows=1000 --rounds=5 --warmup=1
+php -d opcache.enable_cli=1 bench/statement_cache.php "$driver"
+```
+
+测量 MySQL 或 PostgreSQL 时，将 `driver` 改为 `mysql` 或 `pgsql`，并导出 `BENCH_DSN`、`BENCH_USER` 和 `BENCH_PASSWORD`。测试库需允许脚本创建和删除基准表。配置及驱动行为见[语句缓存手册](./USAGE.zh-CN.md#语句缓存)。
 
 ## 本地测试
 
