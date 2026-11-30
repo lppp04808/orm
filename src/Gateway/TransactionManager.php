@@ -448,6 +448,9 @@ final class TransactionManager
 
         /** @var \WeakMap<Entity, EntityState> $frame */
         $frame = new \WeakMap();
+        /**
+         * @var Entity $entity
+         */
         foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
             $frame[$entity] = $entity->captureState($this->metadata->read($entity::class));
             $this->outerTransactionStates[$entity] ??= $state;
@@ -506,6 +509,9 @@ final class TransactionManager
 
             return;
         }
+        /**
+         * @var Entity $entity
+         */
         foreach ($this->txnStatesByContext[$context] ?? [] as $entity => $state) {
             $this->restoreEntity($entity, $state);
         }

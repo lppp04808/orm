@@ -110,7 +110,9 @@ try {
 
 ```php
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Entity;
 
 final class User extends Entity
@@ -126,9 +128,11 @@ final class User extends Entity
     public int $age;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -155,9 +159,11 @@ final class OrderItem extends Entity
     public int $quantity;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -301,7 +307,7 @@ public DateTimeImmutable $published_at;
 
 ### 可配置时间字段自动填充
 
-传统 `int $created_at` / `int $updated_at` 不写其他注解仍兼容。自定义字段名使用 `#[CreatedAt]` 和 `#[UpdatedAt]`，支持 `int` 与 `DateTimeImmutable`：
+自动维护时间戳必须显式标注 `#[CreatedAt]` 或 `#[UpdatedAt]`，与属性名或列名无关。未标注的 `created_at` 和 `updated_at` 是普通字段。支持 `int` 与 `DateTimeImmutable`：
 
 ```php
 use Pixiaoka\Orm\Annotation\CreatedAt;
@@ -329,7 +335,7 @@ public DateTimeImmutable $updated_unix; // 更新时间同样支持 Unix 秒
 
 插入时填充两者，更新时只刷新更新时间。调用方显式修改过更新时间则不覆盖；创建时间不会在普通更新或 UPSERT 冲突更新中被覆盖。插入、批量插入和 UPSERT 都支持自动填充。每个角色只能声明一次、不能共用同一字段、不能标在主键上；不支持其他 PHP 类型。没有这些字段的模型无需配置。
 
-模型生成器会为传统的 `created_at` / `updated_at` 自动附加时间角色注解，但仅当它们映射为 `int` 或可无损读取的 `DateTimeImmutable` 时；其他列名需自行添加上述注解。
+模型生成器不会添加时间戳角色注解；需要自动维护时请手动添加。升级时，如果模型依赖旧的命名约定，请为相应属性补上注解以保留自动维护行为。
 
 ### 乐观锁：#[Version]
 
@@ -1325,7 +1331,9 @@ php vendor/bin/phpunit --display-skipped --fail-on-skipped
 namespace app\model;
 
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Entity;
 
 final class Product extends Entity
@@ -1344,9 +1352,11 @@ final class Product extends Entity
     public string $price;  // 用 BcDecimal 可改为: public BcDecimal $price;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string

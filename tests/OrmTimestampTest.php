@@ -43,6 +43,44 @@ final class OrmTimestampTest extends TestCase
         Session::use(new EntityGateway(new PdoConnection($this->pdo)));
     }
 
+    public function testConventionalNamesWithoutAttributesAreOrdinaryColumns(): void
+    {
+        $this->pdo->exec('CREATE TABLE ordinary_timestamp_record (
+            id INTEGER PRIMARY KEY,
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )');
+        $reader = new MetadataReader();
+        $meta = $reader->read(OrdinaryTimestampRecord::class);
+        self::assertNull($meta->timestampField('created_at'));
+        self::assertNull($meta->timestampField('updated_at'));
+
+        $record = new OrdinaryTimestampRecord();
+        $record->id = 1;
+        $record->body = 'initial';
+        $record->created_at = 31;
+        $record->updated_at = 32;
+        $record->save();
+        $record->body = 'changed';
+        $record->save();
+        self::assertSame(32, $record->updated_at);
+
+        OrdinaryTimestampRecord::insertAll([['id' => 2, 'body' => 'batch', 'created_at' => 51, 'updated_at' => 52]]);
+        OrdinaryTimestampRecord::upsert(['id' => 3, 'body' => 'upsert', 'created_at' => 61, 'updated_at' => 62]);
+        OrdinaryTimestampRecord::upsert(['id' => 1, 'created_at' => 41, 'updated_at' => 42, 'body' => 'conflict']);
+        self::assertSame(
+            [[1, 41, 42], [2, 51, 52], [3, 61, 62]],
+            $this->pdo->query('SELECT id, created_at, updated_at FROM ordinary_timestamp_record ORDER BY id')->fetchAll(PDO::FETCH_NUM),
+        );
+
+        $cache = $reader->export();
+        $cache['models'][OrdinaryTimestampRecord::class]['timestamps'] = ['created_at' => 'created_at', 'updated_at' => 'updated_at'];
+        $this->expectException(MetadataException::class);
+        $this->expectExceptionMessage('regenerate the cache');
+        (new MetadataReader($cache))->read(OrdinaryTimestampRecord::class);
+    }
+
     public function testAttributeNamesAndDateTimeTypesDriveEveryWritePath(): void
     {
         $meta = (new MetadataReader())->read(TimestampRecord::class);
@@ -264,6 +302,27 @@ final class OrmTimestampTest extends TestCase
         $this->expectException(MetadataException::class);
         $this->expectExceptionMessage($message);
         (new MetadataReader())->read($class);
+    }
+}
+
+final class OrdinaryTimestampRecord extends Entity
+{
+    #[Column]
+    #[PrimaryKey]
+    public int $id;
+
+    #[Column]
+    public string $body;
+
+    #[Column]
+    public int $created_at;
+
+    #[Column]
+    public int $updated_at;
+
+    public static function table(): string
+    {
+        return 'ordinary_timestamp_record';
     }
 }
 

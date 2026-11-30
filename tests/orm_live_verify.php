@@ -30,10 +30,12 @@ if (is_file($libAutoload)) {
 
 use Pixiaoka\Orm\Annotation\BelongsTo;
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\HasMany;
 use Pixiaoka\Orm\Annotation\HasOne;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
 use Pixiaoka\Orm\Annotation\Temporal;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Annotation\Version;
 use Pixiaoka\Orm\Cast\BcDecimal;
 use Pixiaoka\Orm\Entity;
@@ -211,9 +213,11 @@ final class VerifyItem extends Entity
     public DateTimeImmutable $happened_at;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string

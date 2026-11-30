@@ -14,6 +14,7 @@ An attribute-driven Active Record ORM for PHP 8.3+, built on PDO with zero runti
 - **Strict persistence types:** native PHP properties, JSON, backed enums, Decimal, and custom `Castable` values.
 - **Flexible identities:** generated keys and ordered composite natural keys with complete-key validation.
 - **Efficient writes:** semantic dirty tracking, optimistic locking, soft deletion, UPSERT, and batch inserts.
+- **Explicit automatic timestamps:** only fields marked with `#[CreatedAt]` or `#[UpdatedAt]` are maintained automatically. Unmarked `created_at` and `updated_at` fields are ordinary columns.
 - **Safe transactions:** nested SAVEPOINTs and rollback restoration for fields and entity snapshots.
 - **Predictable queries:** fresh entity reads, read-only relations, eager loading, relation filters, advanced SQL, and raw results.
 - **Runtime ready:** Fiber/coroutine-aware named sessions, an O(1) LRU statement cache, metadata cache, and observability.

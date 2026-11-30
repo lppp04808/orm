@@ -110,7 +110,9 @@ A pool may call `ping()` when lending or returning a connection, but must first 
 
 ```php
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Entity;
 
 final class User extends Entity
@@ -126,9 +128,11 @@ final class User extends Entity
     public int $age;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -155,9 +159,11 @@ final class OrderItem extends Entity
     public int $quantity;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -301,7 +307,7 @@ Automatic `#[CreatedAt]` / `#[UpdatedAt]` fields support the same storage modes.
 
 ### Configurable automatic timestamps
 
-Traditional `int $created_at` / `int $updated_at` properties remain compatible without additional attributes. Use `#[CreatedAt]` and `#[UpdatedAt]` for custom field names; both `int` and `DateTimeImmutable` are supported:
+Automatic timestamp maintenance requires `#[CreatedAt]` and/or `#[UpdatedAt]`, regardless of the property or column name. Without these attributes, `created_at` and `updated_at` are ordinary fields. Both `int` and `DateTimeImmutable` are supported:
 
 ```php
 use Pixiaoka\Orm\Annotation\CreatedAt;
@@ -329,7 +335,7 @@ public DateTimeImmutable $updated_unix; // Update time supports Unix seconds too
 
 Both timestamps are populated on insert, and only the update timestamp is refreshed on update. An explicitly modified update timestamp is not overwritten. A creation timestamp is not overwritten by ordinary updates or UPSERT conflict updates. Inserts, batch inserts, and UPSERT all support automatic population. Each role may be declared once only; the roles cannot share a field or be placed on a primary key. Other PHP types are unsupported. Models without these fields need no configuration.
 
-The model generator adds timestamp-role attributes to conventional `created_at` / `updated_at` fields only when they map to `int` or a losslessly readable `DateTimeImmutable`. Add the attributes manually for other column names.
+The model generator does not add timestamp-role attributes. Add them manually to opt in. When upgrading a model that relied on the old naming convention, annotate the relevant properties to retain automatic maintenance.
 
 ### Optimistic locking: #[Version]
 
@@ -1326,7 +1332,9 @@ This section illustrates integration into a separate application. The example as
 namespace app\model;
 
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Entity;
 
 final class Product extends Entity
@@ -1345,9 +1353,11 @@ final class Product extends Entity
     public string $price;  // For BcDecimal, use: public BcDecimal $price;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string

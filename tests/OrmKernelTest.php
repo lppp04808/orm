@@ -8,8 +8,10 @@ use DateTimeImmutable;
 use Pixiaoka\Orm\Cast\BcDecimal;
 use DateTimeZone;
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
 use Pixiaoka\Orm\Annotation\Temporal;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Entity;
 use Pixiaoka\Orm\Exception\CastException;
 use Pixiaoka\Orm\Exception\IdentityException;
@@ -54,9 +56,11 @@ final class SurrogateItem extends Entity
     public DateTimeImmutable $happened_at;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -79,9 +83,11 @@ final class Asset extends Entity
     public int $val;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string
@@ -128,6 +134,7 @@ final class Flag extends Entity
     public string $label;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     public static function table(): string
@@ -166,9 +173,11 @@ final class HookedAsset extends Entity
     public int $val;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public int $hookLog = 0;

@@ -6,7 +6,9 @@ namespace Tests\Pixiaoka\Orm;
 
 use DateTimeImmutable;
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Cast\BcDecimal;
 use Pixiaoka\Orm\Entity;
 use Pixiaoka\Orm\Exception\IdentityException;
@@ -410,9 +412,11 @@ final class Item extends Entity
     public BcDecimal $price;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string

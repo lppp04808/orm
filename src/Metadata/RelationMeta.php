@@ -12,6 +12,7 @@ use Pixiaoka\Orm\Exception\MetadataException;
 final readonly class RelationMeta
 {
     /**
+     * @param string $name
      * @param class-string<Entity> $source
      * @param class-string<Entity> $target
      * @param 'hasOne'|'hasMany'|'belongsTo' $kind

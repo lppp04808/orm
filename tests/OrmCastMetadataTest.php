@@ -7,8 +7,10 @@ namespace Tests\Pixiaoka\Orm;
 use DateTimeImmutable;
 use DateTimeZone;
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
 use Pixiaoka\Orm\Annotation\Temporal;
+use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Cast\BcDecimal;
 use Pixiaoka\Orm\Cast\Caster;
 use Pixiaoka\Orm\Entity;
@@ -485,9 +487,11 @@ final class TypedRow extends Entity
     public ?string $opt = null;
 
     #[Column]
+    #[CreatedAt]
     public int $created_at;
 
     #[Column]
+    #[UpdatedAt]
     public int $updated_at = 0;
 
     public static function table(): string

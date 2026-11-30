@@ -5,9 +5,7 @@ declare(strict_types=1);
 namespace Pixiaoka\Orm\Schema;
 
 use DateTimeImmutable;
-use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\Temporal;
-use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Annotation\Version;
 use Pixiaoka\Orm\Cast\BcDecimal;
 
@@ -93,14 +91,6 @@ final class TypeMapper
         }
         if (!$column->primary() && !$column->nullable && $column->name === 'version' && $type === 'int') {
             $imports[] = Version::class;
-        }
-        if (in_array($type, ['int', DateTimeImmutable::class], true)) {
-            if ($column->name === 'created_at') {
-                $imports[] = CreatedAt::class;
-            }
-            if ($column->name === 'updated_at') {
-                $imports[] = UpdatedAt::class;
-            }
         }
 
         return $imports;

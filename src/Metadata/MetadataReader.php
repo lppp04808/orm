@@ -274,7 +274,7 @@ final class MetadataReader
     }
 
     /**
-     * 显式时间角色优先；兼容传统 int created_at/updated_at。
+     * 仅从显式属性读取自动时间戳角色。
      *
      * @param class-string<Entity> $class
      * @param ReflectionClass<Entity> $reflection
@@ -315,11 +315,6 @@ final class MetadataReader
                     throw new MetadataException("$class::$name automatic timestamp fields only support int or DateTimeImmutable");
                 }
                 $ts[$role] = $name;
-            }
-        }
-        foreach (['created_at', 'updated_at'] as $role) {
-            if (!isset($ts[$role]) && isset($fields[$role]) && $fields[$role]->typeName() === 'int') {
-                $ts[$role] = $role;
             }
         }
 
@@ -589,6 +584,9 @@ final class MetadataReader
                     || !is_string($property) || !isset($fields[$property])) {
                     throw new MetadataException($class . ' has invalid metadata cache timestamp fields');
                 }
+            }
+            if ($timestamps != $this->timestamps($class, $reflection, $fields)) {
+                throw new MetadataException($class . ' timestamp roles differ from the metadata cache; regenerate the cache');
             }
             if ($version !== null && (!isset($fields[$version]) || $fields[$version]->primary)) {
                 throw new MetadataException($class . ' has an invalid metadata cache version field');

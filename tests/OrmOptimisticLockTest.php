@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use PDO;
 use PHPUnit\Framework\TestCase;
 use Pixiaoka\Orm\Annotation\Column;
+use Pixiaoka\Orm\Annotation\CreatedAt;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
 use Pixiaoka\Orm\Annotation\UpdatedAt;
 use Pixiaoka\Orm\Annotation\Version;
@@ -797,4 +798,10 @@ final class DuplicateVersionRecord extends InvalidVersionBase { #[Column] #[Vers
 final class PrimaryVersionRecord extends Entity { #[Column] #[PrimaryKey] #[Version] public int $id = 1; #[Column] public string $body = ''; public static function table(): string { return 'invalid'; } }
 final class StringVersionRecord extends InvalidVersionBase { #[Column] #[Version] public string $other = ''; }
 final class NullableVersionRecord extends InvalidVersionBase { #[Column] #[Version] public ?int $other = 1; }
-final class TimeVersionRecord extends InvalidVersionBase { #[Column] #[Version] public int $created_at = 1; }
+final class TimeVersionRecord extends VersionRecord
+{
+    #[Column(name: 'revision')]
+    #[CreatedAt]
+    #[Version]
+    public int $revision;
+}
