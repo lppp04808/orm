@@ -288,7 +288,7 @@ final class Loader
             throw new RelationException('Eager loading ' . $relation->name . ' does not support global limit/offset; run a relation query first and paginate separately with a cursor');
         }
         if ($shape['projection'] || $shape['joins'] || $shape['groupBy'] || $shape['having']
-            || $shape['unions'] || $shape['derivedFrom'] || $shape['distinct'] || $shape['alias']
+            || $shape['unions'] || $shape['derivedFrom'] || $shape['cte'] || $shape['distinct'] || $shape['alias']
             || $shape['lock'] || $shape['relations'] !== []) {
             throw new RelationException('Eager loading ' . $relation->name . ' only allows WHERE/OR, ordering, and deterministic targetKey overrides; complex queries, row locks, and nested with are not supported');
         }

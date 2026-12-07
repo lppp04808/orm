@@ -335,8 +335,8 @@ final readonly class BulkWriter
         $field = $meta->softDeleteField()
             ?? throw new \InvalidArgumentException($meta->class . ' does not declare a soft-delete field');
         $builder->gateway()->assertConditionalWrite($builder->modelClass(), 'conditional UPDATE');
-        $known = $this->knownMatchingEntities($meta, $builder);
         $query = $builder->buildUpdate([$field->property => null]);
+        $known = $this->knownMatchingEntities($meta, $builder);
         $affected = $this->executor->execute($query['sql'], $query['params'], $meta->class);
         if ($affected > 0) {
             foreach ($known as $entity) {
@@ -362,9 +362,9 @@ final readonly class BulkWriter
         $class = $meta->class;
         $softDelete = $force ? null : $meta->softDeleteField();
         if ($softDelete !== null) {
-            $known = $this->knownMatchingEntities($meta, $builder);
             $deletedAt = $this->caster->currentTimestamp($softDelete);
             $query = $builder->buildUpdate([$softDelete->property => $deletedAt]);
+            $known = $this->knownMatchingEntities($meta, $builder);
             $affected = $this->executor->execute($query['sql'], $query['params'], $class);
             if ($affected > 0) {
                 foreach ($known as $entity) {

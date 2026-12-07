@@ -805,7 +805,28 @@ $rows = $first->unionAll($second)
 
 Every branch must return the same number and names of output columns. Use `select()/selectAs()` or aliased `aggregate()`. Local pagination before `union()` belongs to the first branch. The Builder wraps each branch's own `orderBy()/limit()/offset()` according to SQLite/MySQL/PostgreSQL syntax. A nested UNION may be used as a derived table or single-column subquery; use `queryRaw()` for complex raw UNION statements.
 
-### 6.6 Raw SQL: CTEs, window functions, and vendor-specific expressions
+### 6.6 Common table expressions (CTEs)
+
+```php
+$paidTotals = Order::query()->select('user_id')
+    ->aggregate('SUM', 'qty', 'total')
+    ->where('status', 'paid')->groupBy('user_id');
+
+$query = Order::query()->withCte('paid_totals', $paidTotals)
+    ->fromCte('paid_totals')->select('user_id', 'total')
+    ->whereOp('total', '>', 10);
+
+$total = $query->count();
+$rows = $query->orderBy('total', 'DESC')->orderBy('user_id')->limit(20)->rows();
+```
+
+`withCte()` registers a non-recursive SELECT and snapshots its Builder from the same `EntityGateway`. Register multiple definitions in dependency order. `fromCte()` can reference a definition in the query or its outer scope. Use the existing `join()` / `leftJoin()` with a CTE name to reuse it. Names are unique case-insensitively within a scope and must not shadow an outer CTE or a model table read implicitly in that scope.
+
+CTE output columns use their SQL names and database scalar values. Apply soft-delete mode inside the base-table definition. Read CTE sources with `rows()`, `row()`, `value()` or `count()`. `count()` preserves the definitions and omits the outer sort, limit and offset. As with other complex queries, `count($column)` remains limited to unambiguous output columns. `preview()` uses the same compiler as execution. Explicitly project output columns when a UNION branch reads from a CTE.
+
+The structured API supports SELECT only, with no row locks on CTE queries. For recursive CTEs, data-modifying CTEs and vendor-specific clauses, use the parameterized raw SQL APIs below.
+
+### 6.7 Raw SQL: recursive CTEs, window functions, and vendor-specific expressions
 
 ```php
 $rows = Order::queryRaw(

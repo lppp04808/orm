@@ -102,6 +102,7 @@ Session::scope(new EntityGateway(new PdoConnection($pdo)), function (): void {
 | 创建、读取、更新、删除与刷新 | [Active Record](./USAGE.zh-CN.md#4-active-record) |
 | 条件、排序、分页与查询克隆 | [查询构建器](./USAGE.zh-CN.md#5-查询构建器) |
 | JOIN、聚合、子查询、UNION 与原生 SQL | [复杂查询](./USAGE.zh-CN.md#6-复杂查询) |
+| 非递归 SELECT CTE（`withCte()` 与 `fromCte()`） | [公用表表达式](./USAGE.zh-CN.md#66-公用表表达式cte) |
 | 条件写、UPSERT 与行锁 | [条件写入](./USAGE.zh-CN.md#7-条件-update--deleteupsert-与行锁) |
 | 批量插入与仅有生成主键的模型 | [批量插入](./USAGE.zh-CN.md#8-批量插入) |
 | 嵌套事务与回滚保证 | [事务](./USAGE.zh-CN.md#9-事务) |

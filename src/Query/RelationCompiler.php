@@ -90,7 +90,8 @@ final readonly class RelationCompiler
             || ($internal && !$state->relationConstraintValidated)
             || (!$internal && $state->projection !== []) || $state->relationCounts !== [] || $state->joins !== []
             || $state->groupBy !== [] || $state->having !== [] || $state->unions !== []
-            || $state->derivedFrom !== null || $state->distinct || $state->tableAlias !== null
+            || $state->derivedFrom !== null || $state->ctes !== [] || $state->cteFrom !== null
+            || $state->distinct || $state->tableAlias !== null
             || $state->lockMode !== null || $state->eagerRelations !== []) {
             throw new RelationException('Relation constraint ' . $path . ' only allows structured WHERE/OR and nested relation conditions; projections, counts, JOIN, GROUP, UNION, derived tables, DISTINCT, alias, ordering, pagination, row locks, and with are not supported');
         }
@@ -211,9 +212,9 @@ final readonly class RelationCompiler
         if (!$this->hasRelationFeatures($state)) {
             return;
         }
-        if ($state->derivedFrom !== null || $state->joins !== [] || $state->groupBy !== []
+        if ($state->derivedFrom !== null || $state->cteFrom !== null || $state->joins !== [] || $state->groupBy !== []
             || $state->having !== [] || $state->unions !== [] || $state->distinct) {
-            throw new RelationException('Relation filtering/counting requires a parent query without JOIN/GROUP/HAVING/UNION/derived tables/DISTINCT; a parent table alias is allowed');
+            throw new RelationException('Relation filtering/counting requires a parent query without JOIN/GROUP/HAVING/UNION/derived tables/CTE sources/DISTINCT; a parent table alias is allowed');
         }
     }
 
@@ -307,7 +308,7 @@ final readonly class RelationCompiler
 
     public function relationColumn(string $class, QueryState $state, string $column): string
     {
-        if (str_contains($column, '.')) {
+        if ($state->cteFrom !== null || str_contains($column, '.')) {
             return $column;
         }
         $field = $this->resolveField($class, $column);

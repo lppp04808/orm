@@ -17,6 +17,49 @@ final class RenderContext
     private int $index = 0;
     private int $relationAlias = 0;
 
+    /** @var array<string, string|null> 当前作用域内的名字，null 表示定义尚未编译。 */
+    private array $ctes = [];
+
+    public function __construct(public readonly bool $allowCtes = true)
+    {
+    }
+
+    /** @param list<string> $names */
+    public function beginCteScope(array $names): void
+    {
+        foreach ($names as $name) {
+            if ($this->hasCte($name)) {
+                throw new InvalidArgumentException('Nested CTE shadows an outer CTE: ' . $name);
+            }
+        }
+        foreach ($names as $name) {
+            $this->ctes[$name] = null;
+        }
+    }
+
+    /** @param list<string> $names */
+    public function endCteScope(array $names): void
+    {
+        foreach ($names as $name) {
+            unset($this->ctes[$name]);
+        }
+    }
+
+    public function declareCte(string $name): void
+    {
+        $this->ctes[strtolower($name)] = $name;
+    }
+
+    public function hasCte(string $name): bool
+    {
+        return array_key_exists(strtolower($name), $this->ctes);
+    }
+
+    public function visibleCte(string $name): ?string
+    {
+        return $this->ctes[strtolower($name)] ?? null;
+    }
+
     /** @var array<string, true> 外部父表、用户别名及关系目标的真实表名。 */
     private array $relationQualifiers = [];
 

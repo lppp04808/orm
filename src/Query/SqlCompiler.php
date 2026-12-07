@@ -96,11 +96,16 @@ final readonly class SqlCompiler
         $this->assertDeferredRelationExecution($state);
         $this->relations->assertRelationParentSupported($class, $state);
         $this->relations->assertNoRelationCounts($state, 'countSql()');
+        $ctx = new RenderContext();
+        $this->assertCteSelect($state, $ctx);
         if ($this->isSimpleBaseQuery($state)) {
-            $ctx = new RenderContext();
-            $where = $this->renderWhereClause($class, $state, $ctx);
-            $expression = $column === '*' ? '*' : $this->quote($column);
-            $sql = 'SELECT COUNT(' . $expression . ') FROM ' . $this->quote($this->baseTable($class)) . $where;
+            $sql = $this->renderWithCtes($state, $ctx, function () use ($class, $state, $ctx, $column): string {
+                $from = $this->renderFrom($class, $state, $ctx);
+                $where = $this->renderWhereClause($class, $state, $ctx);
+                $expression = $column === '*' ? '*' : $this->quote($column);
+
+                return 'SELECT COUNT(' . $expression . ') FROM ' . $from . $where;
+            });
 
             return ['sql' => $sql, 'params' => $ctx->params()];
         }
@@ -115,10 +120,12 @@ final readonly class SqlCompiler
         $clone->limit = null;
         $clone->offset = 0;
         $clone->lockMode = null;
-        $ctx = new RenderContext();
-        $inner = $this->renderSelect($class, $clone, $ctx);
-        $expression = $column === '*' ? '*' : $this->quote($column);
-        $sql = 'SELECT COUNT(' . $expression . ') FROM (' . $inner . ') AS ' . $this->quote('orm_count');
+        $sql = $this->renderWithCtes($clone, $ctx, function () use ($class, $clone, $ctx, $column): string {
+            $inner = $this->renderSelectBody($class, $clone, $ctx);
+            $expression = $column === '*' ? '*' : $this->quote($column);
+
+            return 'SELECT COUNT(' . $expression . ') FROM (' . $inner . ') AS ' . $this->quote('orm_count');
+        });
 
         return ['sql' => $sql, 'params' => $ctx->params()];
     }
@@ -165,7 +172,7 @@ final readonly class SqlCompiler
         }
 
         $meta = $this->gateway->meta($class);
-        $ctx = new RenderContext();
+        $ctx = new RenderContext(allowCtes: false);
         $sets = [];
         foreach ($set as $column => $value) {
             $field = $this->resolveUpdateField($class, $column);
@@ -215,7 +222,7 @@ final readonly class SqlCompiler
         }
 
         $meta = $this->gateway->meta($class);
-        $ctx = new RenderContext();
+        $ctx = new RenderContext(allowCtes: false);
         $quotedColumn = $this->quote($field->column);
         $sets = [$field->column => $quotedColumn . ' = ' . $quotedColumn . ' ' . $operator . ' ' . $ctx->bind($amount)];
         foreach ($extra as $extraColumn => $value) {
@@ -251,7 +258,7 @@ final readonly class SqlCompiler
             throw new InvalidArgumentException('DELETE requires a WHERE condition; full-table deletes are rejected');
         }
         $meta = $this->gateway->meta($class);
-        $ctx = new RenderContext();
+        $ctx = new RenderContext(allowCtes: false);
         $where = $this->renderWhereClause($class, $state, $ctx);
         if ($where === '') {
             throw new InvalidArgumentException('DELETE WHERE cannot be empty; full-table deletes are rejected');
@@ -262,6 +269,56 @@ final readonly class SqlCompiler
     }
 
     public function renderSelect(string $class, QueryState $state, RenderContext $ctx): string
+    {
+        $this->assertCteSelect($state, $ctx);
+
+        return $this->renderWithCtes($state, $ctx, fn (): string => $this->renderSelectBody($class, $state, $ctx));
+    }
+
+    /** @param callable(): string $renderBody */
+    private function renderWithCtes(QueryState $state, RenderContext $ctx, callable $renderBody): string
+    {
+        if ($state->ctes === []) {
+            return $renderBody();
+        }
+        $names = array_keys($state->ctes);
+        $ctx->beginCteScope($names);
+        try {
+            $definitions = [];
+            foreach ($state->ctes as $definition) {
+                $query = $definition['builder'];
+                $name = $definition['name'];
+                $definitions[] = $this->quote($name) . ' AS ('
+                    . $this->renderSelect($query->modelClass(), $query->state, $ctx) . ')';
+                $ctx->declareCte($name);
+            }
+
+            return 'WITH ' . implode(', ', $definitions) . ' ' . $renderBody();
+        } finally {
+            $ctx->endCteScope($names);
+        }
+    }
+
+    private function assertCteSelect(QueryState $state, RenderContext $ctx): void
+    {
+        if ($state->ctes === [] && $state->cteFrom === null) {
+            return;
+        }
+        if (!$ctx->allowCtes) {
+            $this->assertNoCtes($state, 'UPDATE/DELETE');
+        }
+        if ($state->lockMode !== null) {
+            throw new InvalidArgumentException('CTE queries do not support row locks');
+        }
+        if ($state->cteFrom !== null) {
+            $this->assertNoEagerRelations($state, 'CTE sources');
+            if ($state->softDeleteMode !== 'default') {
+                throw new InvalidArgumentException('Apply withTrashed()/onlyTrashed() inside the base-table CTE definition');
+            }
+        }
+    }
+
+    private function renderSelectBody(string $class, QueryState $state, RenderContext $ctx): string
     {
         if ($state->unions !== []) {
             if ($state->lockMode !== null) {
@@ -359,6 +416,11 @@ final readonly class SqlCompiler
     public function renderUnion(string $class, QueryState $state, RenderContext $ctx): string
     {
         $branch = clone $state;
+        $this->assertCteSelect($branch, $ctx);
+        if ($branch->ctes !== []) {
+            // 单个 UNION 分支的 WITH 要留在该分支的派生表内。
+            return 'SELECT * FROM (' . $this->renderSelect($class, $branch, $ctx) . ') AS ' . $this->quote('orm_union_branch');
+        }
         $branch->nestedUnion = true;
         if ($branch->unions !== []) {
             return $this->renderSelect($class, $branch, $ctx);
@@ -390,7 +452,9 @@ final readonly class SqlCompiler
         $this->relations->assertRelationParentSupported($class, $state);
         $this->assertProjectionAliasesUnique($class, $state);
         $parts = [];
-        if ($state->projection === []) {
+        if ($state->projection === [] && $state->cteFrom !== null) {
+            $parts[] = $this->quote($state->tableAlias ?? $this->cteSourceName($state->cteFrom, $ctx)) . '.*';
+        } elseif ($state->projection === []) {
             $meta = $this->gateway->meta($class);
             $qualifier = null;
             if ($state->joins !== []) {
@@ -444,13 +508,27 @@ final readonly class SqlCompiler
             return '(' . $sub . ') AS ' . $this->quote($state->derivedFrom['alias']);
         }
 
-        $from = $this->quote($this->baseTable($class));
+        if ($state->cteFrom !== null) {
+            $from = $this->quote($this->cteSourceName($state->cteFrom, $ctx));
+        } else {
+            $table = $this->baseTable($class);
+            if ($ctx->hasCte($table)) {
+                throw new InvalidArgumentException('CTE shadows a model table: ' . $table . '; use a different CTE name or explicit fromCte()');
+            }
+            $from = $this->quote($table);
+        }
         $alias = $state->tableAlias ?? $state->relationAlias;
         if ($alias !== null) {
             $from .= ' AS ' . $this->quote($alias);
         }
 
         return $from;
+    }
+
+    private function cteSourceName(string $name, RenderContext $ctx): string
+    {
+        return $ctx->visibleCte($name)
+            ?? throw new InvalidArgumentException('CTE is not visible in this query: ' . $name);
     }
 
     public function renderJoins(QueryState $state, RenderContext $ctx): string
@@ -464,7 +542,11 @@ final readonly class SqlCompiler
                 $sql .= ' ' . $ctx->mergeRaw($join['raw'], $join['params'] ?? [], $this->connectionDriver());
                 continue;
             }
-            $sql .= ' ' . $join['type'] . ' JOIN ' . $this->quote($join['table']) . ' AS ' . $this->quote($join['alias']);
+            $table = $join['table'];
+            if ($ctx->hasCte($table)) {
+                $table = $this->cteSourceName($table, $ctx);
+            }
+            $sql .= ' ' . $join['type'] . ' JOIN ' . $this->quote($table) . ' AS ' . $this->quote($join['alias']);
             /** @var JoinClause $clause */
             $clause = $join['on'];
             if ($clause->isEmpty()) {
@@ -504,7 +586,7 @@ final readonly class SqlCompiler
     public function renderWhereClause(string $class, QueryState $state, RenderContext $ctx): string
     {
         $clauses = [];
-        if ($state->softDeleteMode !== 'with') {
+        if ($state->cteFrom === null && $state->softDeleteMode !== 'with') {
             $field = $this->gateway->meta($class)->softDeleteField();
             if ($field !== null) {
                 $column = $this->quote($this->relations->relationColumn($class, $state, $field->property));
@@ -573,8 +655,8 @@ final readonly class SqlCompiler
                 return $this->renderIn($class, $state, $column, $operator, $value, $ctx);
 
             case 'BETWEEN':
-                $lo = $this->castQueryValue($class, $column, $value[0]);
-                $hi = $this->castQueryValue($class, $column, $value[1]);
+                $lo = $this->castQueryValue($class, $state, $column, $value[0]);
+                $hi = $this->castQueryValue($class, $state, $column, $value[1]);
 
                 return $this->quote($this->relations->relationColumn($class, $state, $column)) . ' BETWEEN ' . $ctx->bind($lo) . ' AND ' . $ctx->bind($hi);
         }
@@ -589,7 +671,7 @@ final readonly class SqlCompiler
             return $this->quote($this->relations->relationColumn($class, $state, $column)) . ' ' . $operator . ' (' . $inner . ')';
         }
 
-        $casted = $this->castQueryValue($class, $column, $value);
+        $casted = $this->castQueryValue($class, $state, $column, $value);
 
         return $this->quote($this->relations->relationColumn($class, $state, $column)) . ' ' . $operator . ' ' . $ctx->bind($casted);
     }
@@ -615,7 +697,7 @@ final readonly class SqlCompiler
         }
         $placeholders = [];
         foreach ($value as $v) {
-            $placeholders[] = $ctx->bind($this->castQueryValue($class, $column, $v));
+            $placeholders[] = $ctx->bind($this->castQueryValue($class, $state, $column, $v));
         }
 
         return $this->quote($this->relations->relationColumn($class, $state, $column)) . ' ' . $operator . ' (' . implode(', ', $placeholders) . ')';
@@ -711,6 +793,9 @@ final readonly class SqlCompiler
     public function projectionShape(string $class, QueryState $state): array
     {
         if ($state->projection === []) {
+            if ($state->cteFrom !== null) {
+                throw new InvalidArgumentException('UNION branches reading a CTE must explicitly select their output columns');
+            }
             $shape = array_map(
                 static fn ($field): string => strtolower($field->column),
                 array_values($this->gateway->meta($class)->fields),
@@ -848,6 +933,9 @@ final readonly class SqlCompiler
 
     public function assertHydratable(QueryState $state): void
     {
+        if ($state->cteFrom !== null) {
+            throw new InvalidArgumentException('CTE sources cannot hydrate entities; use rows()/row()/value()');
+        }
         if (!$this->isSimpleBaseQuery($state)) {
             throw new InvalidArgumentException(
                 'This query contains projections/JOIN/GROUP/UNION/derived tables and cannot hydrate entities; use rows()/row()/value()'
@@ -855,9 +943,17 @@ final readonly class SqlCompiler
         }
     }
 
+    public function assertNoCtes(QueryState $state, string $operation): void
+    {
+        if ($state->ctes !== [] || $state->cteFrom !== null) {
+            throw new InvalidArgumentException($operation . ' does not support CTEs');
+        }
+    }
+
     public function assertWritable(QueryState $state): void
     {
         $this->assertNoEagerRelations($state, 'UPDATE/DELETE');
+        $this->assertNoCtes($state, 'UPDATE/DELETE');
         if ($state->joins !== [] || $state->groupBy !== [] || $state->having !== []
             || $state->unions !== [] || $state->derivedFrom !== null || $state->tableAlias !== null
             || $state->projection !== [] || $state->relationCounts !== []
@@ -975,7 +1071,7 @@ final readonly class SqlCompiler
         return $this->gateway->quoteIdentifier($identifier);
     }
 
-    private function castQueryValue(string $class, string $column, mixed $value): int|float|string|bool|null
+    private function castQueryValue(string $class, QueryState $state, string $column, mixed $value): int|float|string|bool|null
     {
         if ($value instanceof Builder) {
             throw new InvalidArgumentException('Subqueries are not allowed in scalar value positions');
@@ -983,8 +1079,8 @@ final readonly class SqlCompiler
         if (is_array($value) || is_resource($value)) {
             throw new InvalidArgumentException('Condition values must be scalar; array/resource are not allowed');
         }
-        // 基表字段（不带表前缀且是模型列）走 castQueryValue。
-        if (!str_contains($column, '.') && method_exists($this->gateway, 'castQueryValue')) {
+        // 只有无前缀的模型基表字段沿用模型 Caster，CTE 列是查询输出。
+        if ($state->cteFrom === null && !str_contains($column, '.') && method_exists($this->gateway, 'castQueryValue')) {
             $casted = $this->gateway->castQueryValue($class, $column, $value);
             if ($casted !== null || $value === null) {
                 return $casted;

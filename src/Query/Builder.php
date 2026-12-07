@@ -11,7 +11,7 @@ use Pixiaoka\Orm\Exception\RelationException;
 use Pixiaoka\Orm\Relation\Subquery;
 
 /**
- * 结构化查询构建器：单表 / 聚合 / JOIN / 子查询 / 派生表 / UNION / 行锁 / 写操作。
+ * 结构化查询构建器：单表 / 聚合 / JOIN / 子查询 / 派生表 / CTE / UNION / 行锁 / 写操作。
  *
  * @template T of Entity
  */
@@ -133,6 +133,39 @@ final class Builder
         $this->compiler->assertSameGateway($subquery, 'derived table');
         $this->assertIdentifier($alias, 'Derived table alias');
         $this->state->derivedFrom = ['builder' => $subquery, 'alias' => $alias];
+        $this->state->cteFrom = null;
+
+        return $this;
+    }
+
+    /** 声明一个非递归 SELECT CTE，冻结当前查询结构。 @return $this */
+    public function withCte(string $name, Builder $query): self
+    {
+        $this->assertRelationFeatureAllowed('CTEs');
+        $this->assertIdentifier($name, 'CTE name');
+        $key = strtolower($name);
+        if (isset($this->state->ctes[$key])) {
+            throw new InvalidArgumentException('Duplicate CTE name: ' . $name);
+        }
+        if ($query === $this) {
+            throw new InvalidArgumentException('A CTE definition cannot be the same Builder as its parent');
+        }
+        $this->compiler->assertSameGateway($query, 'CTE definition');
+        $this->compiler->assertDeferredRelationExecution($query->state);
+        $this->compiler->assertNoEagerRelations($query->state, 'CTE definition');
+        $this->compiler->assertNoLock($query, 'CTE definition');
+        $this->state->ctes[$key] = ['name' => $name, 'builder' => clone $query];
+
+        return $this;
+    }
+
+    /** 从当前查询或外层已声明的 CTE 读取。 @return $this */
+    public function fromCte(string $name): self
+    {
+        $this->assertRelationFeatureAllowed('CTE sources');
+        $this->assertIdentifier($name, 'CTE name');
+        $this->state->cteFrom = $name;
+        $this->state->derivedFrom = null;
 
         return $this;
     }
@@ -318,6 +351,7 @@ final class Builder
                 $this->relations->assertRelationConstraint($sub->state, 'OR group');
             }
         }
+        $this->compiler->assertNoCtes($sub->state, 'orGroup()');
         if (!$this->state->buildingRelationConstraint) {
             $this->relations->assertNoRelationCounts($sub->state, 'withCount() in orGroup()');
             if ($this->state->relationCounts !== []) {
@@ -577,6 +611,7 @@ final class Builder
             'having' => $this->state->having !== [],
             'unions' => $this->state->unions !== [],
             'derivedFrom' => $this->state->derivedFrom !== null,
+            'cte' => $this->state->ctes !== [] || $this->state->cteFrom !== null,
             'distinct' => $this->state->distinct,
             'alias' => $this->state->tableAlias !== null,
             'lock' => $this->state->lockMode !== null,

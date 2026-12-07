@@ -805,7 +805,28 @@ $rows = $first->unionAll($second)
 
 各分支必须返回相同数量且同名的输出列，请使用 `select()/selectAs()` 或带别名的 `aggregate()`。`union()` 前的局部分页属于首分支；分支自己的 `orderBy()/limit()/offset()` 由 Builder 按 SQLite/MySQL/PostgreSQL 方言包裹。嵌套 UNION 可作为派生表或单列子查询；复杂 raw UNION 请使用 `queryRaw()`。
 
-### 6.6 Raw SQL：CTE、窗口函数和专有表达式
+### 6.6 公用表表达式（CTE）
+
+```php
+$paidTotals = Order::query()->select('user_id')
+    ->aggregate('SUM', 'qty', 'total')
+    ->where('status', 'paid')->groupBy('user_id');
+
+$query = Order::query()->withCte('paid_totals', $paidTotals)
+    ->fromCte('paid_totals')->select('user_id', 'total')
+    ->whereOp('total', '>', 10);
+
+$total = $query->count();
+$rows = $query->orderBy('total', 'DESC')->orderBy('user_id')->limit(20)->rows();
+```
+
+`withCte()` 声明非递归 SELECT，并保存同一 `EntityGateway` 下的 Builder 快照。多个定义按依赖顺序添加。`fromCte()` 可以引用当前或外层作用域内已定义的 CTE，也可以用 `join()` / `leftJoin()` 按名称重复引用。同一作用域中的名称不区分大小写，不得遮蔽外层 CTE 或作用域内隐式读取的模型表。
+
+CTE 输出使用 SQL 列名和数据库标量值。软删除模式应在读取基表的 CTE 定义里设置。从 CTE 取结果使用 `rows()`、`row()`、`value()` 或 `count()`。`count()` 保留 CTE 定义，去掉外层排序和分页。`count($column)` 沿用复杂查询的输出列限制。`preview()` 与实际执行共用编译器。UNION 分支从 CTE 读取时需要显式声明输出列。
+
+结构化 API 只支持 SELECT，CTE 查询不支持行锁。递归 CTE、写入型 CTE 和数据库专有子句可用下面的参数化 Raw SQL。
+
+### 6.7 Raw SQL：递归 CTE、窗口函数和专有表达式
 
 ```php
 $rows = Order::queryRaw(

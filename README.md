@@ -102,6 +102,7 @@ Start with the topics you need; every link opens a section of the complete Engli
 | Create, read, update, delete, and refresh | [Active Record](./USAGE.md#4-active-record) |
 | Conditions, ordering, pagination, and query cloning | [Query Builder](./USAGE.md#5-query-builder) |
 | Joins, aggregates, subqueries, UNION, and raw SQL | [Advanced queries](./USAGE.md#6-advanced-queries) |
+| Non-recursive SELECT CTEs with `withCte()` and `fromCte()` | [Common table expressions](./USAGE.md#66-common-table-expressions-ctes) |
 | Conditional writes, UPSERT, and row locks | [Conditional writes](./USAGE.md#7-conditional-update--delete-upsert-and-row-locks) |
 | Batch inserts and models with only a generated key | [Batch insert](./USAGE.md#8-batch-insert) |
 | Nested transactions and rollback guarantees | [Transactions](./USAGE.md#9-transactions) |

@@ -35,6 +35,10 @@ final class QueryState
     /** @var array{builder: Builder, alias: string}|null */
     public ?array $derivedFrom = null;
 
+    /** @var array<string, array{name: string, builder: Builder}> 按声明顺序保存，键为小写。 */
+    public array $ctes = [];
+    public ?string $cteFrom = null;
+
     /** @var list<array{type: string, table?: string, alias?: string, on?: JoinClause, raw?: string, params?: array}> */
     public array $joins = [];
 
@@ -70,6 +74,7 @@ final class QueryState
         $this->projection = $this->copyValue($this->projection);
         $this->relationCounts = $this->copyValue($this->relationCounts);
         $this->derivedFrom = $this->copyValue($this->derivedFrom);
+        $this->ctes = $this->copyValue($this->ctes);
         $this->joins = $this->copyValue($this->joins);
         $this->groupBy = $this->copyValue($this->groupBy);
         $this->having = $this->copyValue($this->having);
