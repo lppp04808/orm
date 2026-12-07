@@ -134,13 +134,9 @@ final class Loader
             }
             $hadOriginal = array_key_exists($property, $original);
             $hasOriginal = array_key_exists($property, $incoming['original']);
-            $changed[$property] = $hadOriginal !== $hasOriginal
-                || ($hadOriginal && $hasOriginal && !$this->gateway->fieldValuesEqual(
-                    $meta,
-                    $field,
-                    $original[$property],
-                    $incoming['original'][$property],
-                ));
+            $changed[$property] = $hadOriginal && $hasOriginal
+                ? !$this->gateway->fieldValuesEqual($meta, $field, $original[$property], $incoming['original'][$property])
+                : $hadOriginal !== $hasOriginal;
         }
         // 脏实体的版本与字段快照必须保持一致，等待显式刷新或由写入报告版本冲突。
         if ($hasLocalChanges && $meta->version !== null && ($changed[$meta->version] ?? false)) {
