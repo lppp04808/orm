@@ -10,6 +10,7 @@ use Pixiaoka\Orm\Annotation\PrimaryKey;
 use Pixiaoka\Orm\Entity;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Pixiaoka\Orm\Metadata\MetadataReader;
 use Pixiaoka\Orm\ModelGenerator;
@@ -63,6 +64,7 @@ final class LiveColumnDefaultsEntity extends Entity
  * 显式配置 PIXIAOKA_ORM_LIVE_MYSQL_DSN / PIXIAOKA_ORM_LIVE_PGSQL_DSN 才执行。
  * 默认跳过，不把本机服务或 CI 凭据写进库测试；只创建并删除本次随机表。
  */
+#[Group('db-integration')]
 final class SchemaLiveTest extends TestCase
 {
     private string $directory;

@@ -7,6 +7,7 @@ namespace Tests\Pixiaoka\Orm;
 use InvalidArgumentException;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Pixiaoka\Orm\Annotation\Column;
 use Pixiaoka\Orm\Annotation\PrimaryKey;
@@ -18,6 +19,7 @@ use Pixiaoka\Orm\Query\Builder;
 use Pixiaoka\Orm\Query\JoinClause;
 use Pixiaoka\Orm\Session;
 
+#[Group('db-integration')]
 final class CteQueryTest extends TestCase
 {
     #[DataProvider('drivers')]

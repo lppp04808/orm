@@ -38,6 +38,7 @@
     },
     "scripts": {
         "analyse": "phpstan analyse --no-progress --memory-limit=512M",
-        "test": "phpunit --configuration phpunit.xml"
+        "test": "phpunit --configuration phpunit.xml",
+        "test:db": "phpunit --configuration phpunit.xml --group db-integration"
     }
 }

@@ -147,6 +147,13 @@ final class OrmComplexQueryTest extends TestCase
         $rows = ComplexOrder::query()->whereIn('id', $paidOrders)->orderBy('id')->rows();
         self::assertSame([1, 2], array_map(fn (array $row): int => (int) $row['id'], $rows));
 
+        $scalar = ComplexOrder::query()->select('qty')->where('id', 1);
+        $scalarComparison = ComplexOrder::query()->whereOp('qty', '>', $scalar)->orderBy('id');
+        $scalarSql = $scalarComparison->build();
+        self::assertStringContainsString('"qty" > (SELECT', $scalarSql['sql']);
+        self::assertSame(['q0' => 1], $scalarSql['params']);
+        self::assertSame(['B', 'C', 'D'], array_column($scalarComparison->rows(), 'sku'));
+
         $maxQty = ComplexOrder::query()->aggregate('MAX', 'qty');
         self::assertSame('D', ComplexOrder::query()->whereOp('qty', '=', $maxQty)->row()['sku']);
 

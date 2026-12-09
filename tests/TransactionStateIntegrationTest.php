@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Pixiaoka\Orm;
 
 use PDO;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Pixiaoka\Orm\Exception\TransactionException;
 use Pixiaoka\Orm\Gateway\EntityGateway;
@@ -12,6 +13,7 @@ use Pixiaoka\Orm\Gateway\PdoConnection;
 use Pixiaoka\Orm\Session;
 
 /** 仅在显式提供测试 DSN 时连接真实数据库；绝不回退到本机默认实例。 */
+#[Group('db-integration')]
 final class TransactionStateIntegrationTest extends TestCase
 {
     public function testMysqlImplicitDdlCommitMakesRollbackUnknown(): void

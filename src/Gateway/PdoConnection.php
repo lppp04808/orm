@@ -22,6 +22,7 @@ final class PdoConnection implements ManagedConnection, DriverAwareConnection
     /**
      * @param PDO $pdo
      * @param \Closure|null $insertId 代替 lastInsertId，测试用
+     * @param int $statementCacheSize
      */
     public function __construct(
         private readonly PDO       $pdo,
@@ -80,7 +81,11 @@ final class PdoConnection implements ManagedConnection, DriverAwareConnection
      * 显式保留 PHP 标量类型，避免 SQLite 数值比较和 LIMIT/OFFSET 出现
      * 与字面量 SQL 不同的结果，同时让 MySQL/PostgreSQL 行为保持一致。
      *
+     * @param string $sql
      * @param array<int|string, int|float|string|bool|null> $params
+     * @param bool $cacheable
+     * @return PDOStatement
+     * @throws \Throwable
      */
     private function prepare(string $sql, array $params, bool $cacheable = true): PDOStatement
     {
@@ -244,15 +249,14 @@ final class PdoConnection implements ManagedConnection, DriverAwareConnection
         if ($depth === 0) {
             throw new \LogicException('The connection has no transaction to commit');
         }
+        $this->assertConsistentTransactionState('commit');
         if ($depth > 1) {
-            $this->assertConsistentTransactionState('commit');
             $this->execute('RELEASE SAVEPOINT sp_' . $depth, [], cacheable: false);
             $this->transactionDepth--;
 
             return true;
         }
 
-        $this->assertConsistentTransactionState('commit');
         $committed = $this->pdo->commit();
         if (!$committed) {
             return false;
@@ -269,8 +273,8 @@ final class PdoConnection implements ManagedConnection, DriverAwareConnection
         if ($depth === 0) {
             return true;
         }
+        $this->assertConsistentTransactionState('rollback');
         if ($depth > 1) {
-            $this->assertConsistentTransactionState('rollback');
             // MySQL、PostgreSQL、SQLite 均支持：回滚保存点后释放同名保存点。
             // 两条语句都成功才减少深度；失败交由 Gateway 禁止复用该连接。
             $this->execute('ROLLBACK TO SAVEPOINT sp_' . $depth, [], cacheable: false);
@@ -280,7 +284,6 @@ final class PdoConnection implements ManagedConnection, DriverAwareConnection
             return true;
         }
 
-        $this->assertConsistentTransactionState('rollback');
         $rolledBack = $this->pdo->rollBack();
         if (!$rolledBack) {
             return false;
